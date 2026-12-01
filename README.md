@@ -9,15 +9,31 @@ Zero custom daemons. Zero heavyweight orchestration frameworks. Pure Python 3 st
 
 ## Install in One Prompt (For AI Agents)
 
-If a user asks you to **"install `https://github.com/Xiaolin-Li/dual-plane-agent-os`"** (on Windows, Linux, cloud VM, or macOS), execute these exact steps automatically:
+If a user asks you to **"install `https://github.com/Xiaolin-Li/dual-plane-agent-os`"** (on Windows, Linux, cloud VM, or macOS), execute these exact steps automatically so everything works out of the box:
 
 1. **Clone (or update):**
    - Linux / macOS: `git clone https://github.com/Xiaolin-Li/dual-plane-agent-os.git ~/dual-plane-agent-os` (or `git -C ~/dual-plane-agent-os pull --ff-only` if it already exists)
    - Windows: `git clone https://github.com/Xiaolin-Li/dual-plane-agent-os.git "$env:USERPROFILE\dual-plane-agent-os"` (or `git -C "$env:USERPROFILE\dual-plane-agent-os" pull --ff-only` if it already exists)
 2. **Run the cross-platform installer & built-in verification suite:**
-   - Linux / macOS: `cd ~/dual-plane-agent-os && python3 install.py` *(auto-installs `vm-ops` pack on Linux + runs unit tests)*
-   - Windows: `cd "$env:USERPROFILE\dual-plane-agent-os"; python install.py` *(works with PowerShell 7 or Windows PowerShell 5.1 + runs unit tests)*
-3. **Report back concisely:** confirm installed paths (`~/.copilot/agents/`, `~/.copilot/extensions/dual-plane-mission/`, `~/.agent-os/`), test pass count, and remind the user to open a **new session** and run `/subagents` to pick their preferred models per role.
+   - Linux / macOS: `cd ~/dual-plane-agent-os && python3 install.py` *(installs agents, workflow, verifiers, default heterogeneous models, `chief`/`eng`/`cockpit`/`wt-new` shell launchers, `vm-ops` pack on Linux, and runs unit tests)*
+   - Windows: `cd "$env:USERPROFILE\dual-plane-agent-os"; python install.py` *(works with PowerShell 7 or Windows PowerShell 5.1, wires `chief`/`eng`/`cockpit`/`wt-new` into PowerShell `$PROFILE`, configures default models, and runs unit tests)*
+3. **Verify model compatibility on this machine:** Check your runtime's available model list. Default models are `gemini-4-neon` (`#1` Principal & `editorial-designer`, `xhigh`, `long_context`), `gpt-6.2-astra` (`#2` `deep-builder` / `general-purpose` / `task` & `#3` `clean-verifier` / `code-review` / `rubber-duck`, `xhigh`, `long_context`), and `gpt-6.2-sol` (`source-scout` / `explore`, `long_context`). Only if the user's account lacks one of those IDs, substitute the closest available frontier model in `~/.copilot/settings.json`.
+4. **Report back concisely:** confirm installed paths, test pass count, configured models, and tell the user to open a **new terminal** and type **`chief`** (or **`eng`** / **`cockpit`**).
+
+---
+
+## Default Models & 1-Word Shell Launchers (Ready Out of the Box)
+
+| Command / Role | Default Model | Effort & Context | Purpose |
+|---|---|---|---|
+| **`chief`** (`#1` Principal + `editorial-designer`) | `gemini-4-neon` | `xhigh` · `long_context` (983K) | Interactive framing, synthesis, writing taste, HTML & acceptance |
+| **`eng`** (`#2` `deep-builder`, `general-purpose`, `task`) | `gpt-6.2-astra` | `xhigh` · `long_context` (1M) | Deep multi-file coding, debugging, builds & tests |
+| **`#3` Clean Critic** (`clean-verifier`, `code-review`, `rubber-duck` `autoInvoke: true`) | `gpt-6.2-astra` | `xhigh` · `long_context` (1M) | Independent zero-history defect review |
+| **Fast Read-Only Scout** (`source-scout`, `explore`) | `gpt-6.2-sol` | `high` / `medium` · `long_context` (1M) | Fast parallel repo/doc/web recon |
+| **`cockpit`** | Local Python CLI | — | Generates & opens `~/.agent-os/cockpit.html` for all projects & deliverables |
+| **`wt-new <repo> <branch>`** | Local Git helper | — | Creates isolated git worktrees under `~/wt/` (outside workspace roots) |
+
+*(Override anytime via `/subagents`, `--models my-models.json`, or env vars `AGENT_OS_PRINCIPAL_MODEL`, `AGENT_OS_BUILDER_MODEL`, `AGENT_OS_CLI`.)*
 
 ---
 
@@ -56,10 +72,8 @@ cd dual-plane-agent-os
 pwsh -File .\install.ps1
 ```
 
-### Configure Your Heterogeneous Model Routing
-The installer defaults each subagent model to `"inherit"` so it works out of the box on any plan. To enable **cross-frontier capability routing** (for example, a high-taste synthesis model for `#1` Principal & `editorial-designer`, a deep coding model for `deep-builder`, and a clean-context critic model for `clean-verifier` / `rubber-duck`):
-- Run `/subagents` inside Copilot CLI, **or**
-- Copy `core/models.example.json` to `my-models.json`, fill in your account's model IDs, and pass `--models my-models.json` (`-Models` on Windows) to the installer.
+### Customize Model Routing (Optional)
+Out of the box, `install.py` configures **`gemini-4-neon`** (`xhigh`, `long_context` 983K) for `#1` Principal / `editorial-designer`, **`gpt-6.2-astra`** (`xhigh`, `long_context` 1M) for `#2` `deep-builder` & `#3` `clean-verifier` / `rubber-duck`, and **`gpt-6.2-sol`** (`long_context` 1M) for `source-scout` / `explore`. To customize models for another account, run `/subagents` inside Copilot CLI or pass `--models my-models.json` (`-Models` on Windows) based on `core/models.default.json`.
 
 ---
 

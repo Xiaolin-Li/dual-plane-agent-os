@@ -135,7 +135,7 @@
 <body>
 <div class="wrap">
   <div class="topbar">
-    <div class="brand">Dual-Plane Agent OS · v2.0</div>
+    <div class="brand">Dual-Plane Agent OS · v2.1</div>
     <nav class="topnav" aria-label="Handbook navigation">
       <a href="#why">Why It Works</a>
       <a href="#architecture">Architecture</a>
@@ -161,7 +161,7 @@
     <div class="pitch-strip">
       <div class="pitch-item">
         <strong>1. Capability Routing Beats Monoculture</strong>
-        <span>Route each role to the frontier model best at that job via native <code>/subagents</code> or <code>models.example.json</code>—keeping writing taste separate from compiler grind.</span>
+        <span>Route each role to the frontier model best at that job via native <code>/subagents</code> or <code>models.default.json</code>—keeping writing taste separate from compiler grind.</span>
       </div>
       <div class="pitch-item">
         <strong>2. Inverse Trust Pyramid</strong>
@@ -247,21 +247,23 @@
       </div>
 
       <div class="tab-panel active" id="i-linux">
-        <p>Clone the repository or extract the release tarball on your Linux machine / cloud VM and run:</p>
-<pre><code>bash install.sh --pack vm-ops</code></pre>
-        <p>Installs the 4 agents into <code>~/.copilot/agents/</code> (and <code>~/.claude/agents/</code> if Claude Code is present), copies the writing skill and Dynamic Workflow extension, wires the orchestration reflex into <code>~/.copilot/copilot-instructions.md</code>, backs up and merges <code>subagents.agents</code> into <code>~/.copilot/settings.json</code>, installs verifiers + <code>cockpit.py</code> + <code>vm_preflight.sh</code> into <code>~/.agent-os/</code>, and runs a disk/health preflight.</p>
+        <p>Tell any AI agent <code>install https://github.com/Xiaolin-Li/dual-plane-agent-os</code>, or run directly on Linux / Cloud VM / macOS:</p>
+<pre><code>git clone https://github.com/Xiaolin-Li/dual-plane-agent-os.git ~/dual-plane-agent-os
+cd ~/dual-plane-agent-os &amp;&amp; python3 install.py</code></pre>
+        <p>Installs the 4 agents, writing skill, Dynamic Workflow, Plane-0 verifiers, Mission Cockpit, default heterogeneous models (<code>gemini-4-neon</code> 983K for <code>#1</code>, <code>gpt-6.2-astra</code> 1M for <code>#2</code>/<code>#3</code>, <code>gpt-6.2-sol</code> 1M for scouts), 1-word shell launchers (<code>chief</code>, <code>eng</code>, <code>cockpit</code>, <code>wt-new</code> in <code>~/.bashrc</code>/<code>~/.zshrc</code>), and <code>vm-ops</code> disk preflight on Linux.</p>
       </div>
 
       <div class="tab-panel" id="i-win">
-        <p>Clone or extract the repository and run in PowerShell 7:</p>
-<pre><code>pwsh -File .\install.ps1</code></pre>
-        <p>Pass <code>-Models .\my-models.json</code> to apply a custom heterogeneous model routing preset.</p>
+        <p>Tell any AI agent <code>install https://github.com/Xiaolin-Li/dual-plane-agent-os</code>, or run in PowerShell 5.1 / 7:</p>
+<pre><code>git clone https://github.com/Xiaolin-Li/dual-plane-agent-os.git "$env:USERPROFILE\dual-plane-agent-os"
+cd "$env:USERPROFILE\dual-plane-agent-os"; python install.py</code></pre>
+        <p>Automatically configures <code>~/.copilot/settings.json</code> with default models and wires <code>chief</code>, <code>eng</code>, <code>cockpit</code>, and <code>wt-new</code> into your PowerShell <code>$PROFILE</code>. Open a new terminal and type <code>chief</code>.</p>
       </div>
 
       <div class="tab-panel" id="i-test">
-        <p>Run the self-contained verification suite (Python 3 stdlib only, zero external packages):</p>
+        <p><code>install.py</code> runs the full verification suite automatically, or invoke it manually anytime:</p>
 <pre><code>python3 -m unittest discover -s tests -v</code></pre>
-        <p>Inside a new Copilot CLI session, run <code>/subagents</code> to assign your preferred frontier models per role and <code>/context</code> to inspect Turn-0 token usage.</p>
+        <p>Open a new terminal and type <code>chief</code> to launch Plane 1 (<code>gemini-4-neon</code> <code>xhigh</code> <code>long_context</code>), <code>eng</code> for Plane 2 (<code>gpt-6.2-astra</code> <code>xhigh</code> <code>long_context</code>), or <code>cockpit</code> for your Mission Board. Run <code>/subagents</code> anytime to customize models.</p>
       </div>
     </div>
   </section>

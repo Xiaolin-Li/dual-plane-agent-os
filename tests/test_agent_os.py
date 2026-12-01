@@ -244,25 +244,49 @@ class TestCockpitAndContinuationGate(unittest.TestCase):
 
 
 class TestCleanInstall(unittest.TestCase):
-    def test_isolated_windows_install(self) -> None:
-        pwsh = shutil.which("pwsh")
+    def test_isolated_windows_install_and_inherit_upgrade(self) -> None:
+        pwsh = shutil.which("pwsh") or shutil.which("powershell")
         if not pwsh:
-            self.skipTest("pwsh not installed")
+            self.skipTest("PowerShell not installed")
         with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td)
+            # Pre-seed an older v2.0.0 settings.json with "inherit" to verify automatic upgrade
+            copilot_dir = home / ".copilot"
+            copilot_dir.mkdir(parents=True)
+            (copilot_dir / "settings.json").write_text(
+                json.dumps({"subagents": {"agents": {"deep-builder": {"model": "inherit", "effortLevel": "xhigh"}}}}),
+                encoding="utf-8",
+            )
             proc = subprocess.run(
-                [pwsh, "-NoProfile", "-File", str(REPO_ROOT / "install.ps1"), "-TargetHome", td],
+                [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(REPO_ROOT / "install.ps1"), "-TargetHome", td, "-SkipProfile"],
                 capture_output=True,
                 text=True,
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            home = pathlib.Path(td)
             self.assertEqual(len(list((home / ".copilot" / "agents").glob("*.agent.md"))), 4)
             self.assertTrue((home / ".copilot" / "extensions" / "dual-plane-mission" / "extension.mjs").exists())
             self.assertTrue((home / ".agent-os" / "core" / "bin" / "cockpit.py").exists())
+            self.assertTrue((home / ".agent-os" / "core" / "launchers" / "launchers.ps1").exists())
             settings = json.loads((home / ".copilot" / "settings.json").read_text(encoding="utf-8"))
-            self.assertEqual(settings["subagents"]["agents"]["deep-builder"]["effortLevel"], "xhigh")
+            self.assertEqual(settings["effortLevel"], "xhigh")
+            self.assertEqual(settings["contextTier"], "long_context")
+            self.assertEqual(settings["subagents"]["agents"]["deep-builder"]["model"], "gpt-6.2-astra")
+            self.assertEqual(settings["subagents"]["agents"]["deep-builder"]["contextTier"], "long_context")
+            self.assertEqual(settings["subagents"]["agents"]["editorial-designer"]["model"], "gemini-4-neon")
+            self.assertEqual(settings["subagents"]["agents"]["source-scout"]["model"], "gpt-6.2-sol")
             self.assertTrue(settings["subagents"]["agents"]["rubber-duck"]["autoInvoke"])
+
+            # Verify launchers.ps1 loads cleanly and exposes chief, eng, cockpit, wt-new
+            lp = home / ".agent-os" / "core" / "launchers" / "launchers.ps1"
+            chk = subprocess.run(
+                [pwsh, "-NoProfile", "-Command", f". '{lp}'; @('chief','eng','cockpit','wt-new') | ForEach-Object {{ Get-Command $_ -ErrorAction Stop | Out-Null }}; Write-Output OK"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+            self.assertIn("OK", chk.stdout)
 
 
 if __name__ == "__main__":

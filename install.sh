@@ -11,6 +11,7 @@ PACK="none"
 TARGET_HOME="$HOME"
 MODELS_FILE=""
 SKIP_SETTINGS=0
+SKIP_PROFILE=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -18,6 +19,7 @@ while [ $# -gt 0 ]; do
     --target-home) TARGET_HOME="$2"; shift 2 ;;
     --models) MODELS_FILE="$2"; shift 2 ;;
     --skip-settings-merge) SKIP_SETTINGS=1; shift ;;
+    --skip-profile) SKIP_PROFILE=1; shift ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -26,7 +28,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COPILOT_HOME="$TARGET_HOME/.copilot"
 CLAUDE_HOME="$TARGET_HOME/.claude"
 AGENT_OS_HOME="$TARGET_HOME/.agent-os"
-MODELS_JSON="${MODELS_FILE:-$SCRIPT_DIR/core/models.example.json}"
+MODELS_JSON="${MODELS_FILE:-$SCRIPT_DIR/core/models.default.json}"
 
 echo "Installing Dual-Plane Agent OS -> $TARGET_HOME (pack=$PACK)"
 
@@ -51,17 +53,18 @@ mkdir -p "$COPILOT_HOME/extensions/dual-plane-mission"
 cp "$SCRIPT_DIR/core/workflows/dual-plane-mission/extension.mjs" "$COPILOT_HOME/extensions/dual-plane-mission/extension.mjs"
 echo "  [ok] Workflow extension -> $COPILOT_HOME/extensions/dual-plane-mission"
 
-# 4. Install Plane-0 verifiers, contracts, hooks, cockpit, and Tier-3 spawner
-mkdir -p "$AGENT_OS_HOME/core/verifiers" "$AGENT_OS_HOME/core/contracts" "$AGENT_OS_HOME/core/bin" "$AGENT_OS_HOME/core/hooks"
+# 4. Install Plane-0 verifiers, contracts, hooks, launchers, cockpit, and Tier-3 spawner
+mkdir -p "$AGENT_OS_HOME/core/verifiers" "$AGENT_OS_HOME/core/contracts" "$AGENT_OS_HOME/core/bin" "$AGENT_OS_HOME/core/hooks" "$AGENT_OS_HOME/core/launchers"
 cp "$SCRIPT_DIR"/core/verifiers/*.py "$AGENT_OS_HOME/core/verifiers/"
 cp "$SCRIPT_DIR"/core/contracts/*.json "$AGENT_OS_HOME/core/contracts/"
 cp "$SCRIPT_DIR"/core/bin/*.py "$AGENT_OS_HOME/core/bin/"
 cp "$SCRIPT_DIR"/core/hooks/*.py "$SCRIPT_DIR"/core/hooks/*.json "$AGENT_OS_HOME/core/hooks/"
+cp "$SCRIPT_DIR"/core/launchers/*.sh "$SCRIPT_DIR"/core/launchers/*.ps1 "$AGENT_OS_HOME/core/launchers/"
 cp "$SCRIPT_DIR/core/AGENTS.md" "$AGENT_OS_HOME/AGENTS.md"
 cp "$SCRIPT_DIR/core/copilot-instructions-snippet.md" "$AGENT_OS_HOME/copilot-instructions-snippet.md"
-cp "$SCRIPT_DIR/core/models.example.json" "$AGENT_OS_HOME/models.example.json"
-chmod +x "$AGENT_OS_HOME"/core/verifiers/*.py "$AGENT_OS_HOME"/core/bin/*.py "$AGENT_OS_HOME"/core/hooks/*.py
-echo "  [ok] Runtime verifiers, cockpit, hooks & spawner -> $AGENT_OS_HOME"
+cp "$SCRIPT_DIR/core/models.default.json" "$AGENT_OS_HOME/models.default.json"
+chmod +x "$AGENT_OS_HOME"/core/verifiers/*.py "$AGENT_OS_HOME"/core/bin/*.py "$AGENT_OS_HOME"/core/hooks/*.py "$AGENT_OS_HOME"/core/launchers/*.sh
+echo "  [ok] Runtime verifiers, cockpit, hooks, launchers & spawner -> $AGENT_OS_HOME"
 
 # 4b. Append Dual-Plane reflex to ~/.copilot/copilot-instructions.md if absent
 CI_PATH="$COPILOT_HOME/copilot-instructions.md"
@@ -101,19 +104,51 @@ preset_sub = preset.get("subagents", {})
 
 data.setdefault("experimental", True)
 data.setdefault("showReasoning", True)
+data.setdefault("effortLevel", preset.get("effortLevel", "xhigh"))
+data.setdefault("contextTier", preset.get("contextTier", "long_context"))
+footer = data.setdefault("footer", {})
+footer.setdefault("showModelEffort", preset.get("footer", {}).get("showModelEffort", True))
+
 sub = data.setdefault("subagents", {})
 sub.setdefault("maxConcurrency", preset_sub.get("maxConcurrency", 4))
 sub.setdefault("contextManagementTools", preset_sub.get("contextManagementTools", True))
 agents = sub.setdefault("agents", {})
 for k, v in preset_sub.get("agents", {}).items():
-    agents.setdefault(k, v)
+    cur = agents.get(k)
+    if not isinstance(cur, dict) or cur.get("model") in (None, "", "inherit"):
+        agents[k] = dict(v)
+    else:
+        for fk, fv in v.items():
+            cur.setdefault(fk, fv)
 
 settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-print(f"  [ok] Merged subagents config -> {settings_path}")
+print(f"  [ok] Configured default heterogeneous models -> {settings_path}")
 PY
 fi
 
-# 6. Optional Linux / Cloud VM Pack
+# 6. Wire 1-word shell launchers (chief, eng, cockpit, wt-new) into ~/.bashrc (and ~/.zshrc if present)
+if [ "$SKIP_PROFILE" -eq 0 ]; then
+  MARKER="# >>> dual-plane-agent-os core launchers >>>"
+  END_MARKER="# <<< dual-plane-agent-os core launchers <<<"
+  for rc in "$TARGET_HOME/.bashrc" "$TARGET_HOME/.zshrc"; do
+    if [ "$rc" = "$TARGET_HOME/.zshrc" ] && [ ! -f "$rc" ] && ! command -v zsh >/dev/null 2>&1; then
+      continue
+    fi
+    touch "$rc"
+    if ! grep -qF "$MARKER" "$rc" 2>/dev/null; then
+      {
+        printf "\n%s\n" "$MARKER"
+        printf '[ -f "$HOME/.agent-os/core/launchers/launchers.sh" ] && source "$HOME/.agent-os/core/launchers/launchers.sh"\n'
+        printf "%s\n" "$END_MARKER"
+      } >> "$rc"
+      echo "  [ok] Wired launchers (chief, eng, cockpit, wt-new) -> $rc"
+    else
+      echo "  [ok] Launchers already wired -> $rc"
+    fi
+  done
+fi
+
+# 7. Optional Linux / Cloud VM Pack
 if [ "$PACK" = "vm-ops" ]; then
   mkdir -p "$AGENT_OS_HOME/packs/vm-ops"
   cp "$SCRIPT_DIR"/packs/vm-ops/* "$AGENT_OS_HOME/packs/vm-ops/"
@@ -124,4 +159,4 @@ if [ "$PACK" = "vm-ops" ]; then
   fi
 fi
 
-echo "Install complete. Open Copilot CLI and run /subagents to pin your preferred models per role."
+echo "Install complete! Open a new shell (or source ~/.bashrc) and type: chief (Gemini 4 Neon #1), eng (GPT-6.2 Astra #2), or cockpit."

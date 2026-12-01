@@ -64,6 +64,7 @@ def build_command(
             cmd += ["--model", model]
         if effort:
             cmd += ["--reasoning-effort", effort]
+        cmd += ["--context", "long_context"]
         if agent:
             cmd += ["--agent", agent]
         return cmd
@@ -114,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
     brief = json.loads(brief_path.read_text(encoding="utf-8"))
     work_dir = pathlib.Path(brief["work_dir"]).resolve()
     receipt_path = (args.receipt or (brief_path.parent / "receipt.json")).resolve()
-    model = args.model or brief.get("model")
+    model = args.model or brief.get("model") or "gpt-6.2-astra"
     session_id = str(uuid.uuid4())
 
     harness = detect_harness(args.harness)

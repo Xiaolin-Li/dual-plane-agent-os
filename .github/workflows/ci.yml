@@ -25,6 +25,7 @@ jobs:
       - name: Check bash script syntax
         run: |
           bash -n install.sh
+          bash -n core/launchers/launchers.sh
           bash -n packs/vm-ops/vm_preflight.sh
           bash -n packs/vm-ops/run_background.sh
       - name: Test clean-room Linux install
@@ -34,7 +35,10 @@ jobs:
           test -f "$TMP_HOME/.copilot/agents/deep-builder.agent.md"
           test -f "$TMP_HOME/.copilot/extensions/dual-plane-mission/extension.mjs"
           test -f "$TMP_HOME/.agent-os/core/bin/cockpit.py"
+          test -f "$TMP_HOME/.agent-os/core/launchers/launchers.sh"
           test -f "$TMP_HOME/.agent-os/packs/vm-ops/vm_preflight.sh"
+          grep -q "dual-plane-agent-os core launchers" "$TMP_HOME/.bashrc"
+          bash -c "source '$TMP_HOME/.agent-os/core/launchers/launchers.sh' && type chief eng cockpit wt-new >/dev/null"
 
   verify-windows:
     runs-on: windows-latest

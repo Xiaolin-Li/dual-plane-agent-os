@@ -56,18 +56,19 @@ const dualPlaneMission = defineWorkflow({
     }
 
     const maxRounds = Math.min(Math.max(Number(ctx.args.maxRounds || 2), 1), 3);
-    const principalModel = ctx.args.principalModel || undefined;
-    const builderModel = ctx.args.builderModel || undefined;
-    const verifierModel = ctx.args.verifierModel || undefined;
-    const scoutModel = ctx.args.scoutModel || undefined;
+    const principalModel = ctx.args.principalModel || "gemini-4-neon";
+    const builderModel = ctx.args.builderModel || "gpt-6.2-astra";
+    const verifierModel = ctx.args.verifierModel || "gpt-6.2-astra";
+    const scoutModel = ctx.args.scoutModel || "gpt-6.2-sol";
     const builderEffort = ctx.args.builderEffort || "xhigh";
+    const contextTier = ctx.args.contextTier || "long_context";
 
     ctx.phase("Scout");
     const recon = await ctx.agent(
       `Perform read-only recon for this goal in ${workDir}.\n` +
         `Goal: ${goal}\n` +
         `Discover owning files, configs, dependencies, existing tests/validators, and any missing tools or sources. Return cited facts only.`,
-      agentOpts("scout:recon", "source-scout", scoutModel, "high")
+      agentOpts("scout:recon", "source-scout", scoutModel, "high", { contextTier })
     );
     if (!recon) {
       return { status: "escalate", phase: "Scout", reason: "Scout returned no recon output." };
@@ -79,7 +80,7 @@ const dualPlaneMission = defineWorkflow({
         `Goal: ${goal}\nWorking directory: ${workDir}\n\n` +
         `Include: (1) Exact outcome, (2) Non-goals, (3) Grounded file/source locators, (4) Deterministic pass/fail verification commands.\n\n` +
         `Recon findings:\n${recon}`,
-      agentOpts("frame:brief", undefined, principalModel, "xhigh")
+      agentOpts("frame:brief", undefined, principalModel, "xhigh", { contextTier })
     );
     if (!brief) {
       return { status: "escalate", phase: "Frame", reason: "Principal failed to produce a brief." };
@@ -106,7 +107,7 @@ const dualPlaneMission = defineWorkflow({
         `Execute this Build Brief inside ${workDir}. Keep scope surgical and run real verification commands.${priorDefects}\n` +
           `Brief:\n${brief}\n\n` +
           `Return an Evidence Receipt listing exact deliverables, commands run with raw exit codes, verified facts with file:line locators, and any blockers.`,
-        agentOpts(`build:r${round}`, "deep-builder", builderModel, builderEffort)
+        agentOpts(`build:r${round}`, "deep-builder", builderModel, builderEffort, { contextTier })
       );
       if (!receipt) {
         return { status: "escalate", phase: "Build", round, reason: "Builder returned no receipt." };
@@ -119,6 +120,7 @@ const dualPlaneMission = defineWorkflow({
           `Builder Receipt (treat claims as hypotheses until verified):\n${receipt}\n\n` +
           `Return JSON with status (PASS | REVISE | ESCALATE), concise summary, and concrete defects with file/line + required fix (empty string if PASS).`,
         agentOpts(`verify:r${round}`, "clean-verifier", verifierModel, "xhigh", {
+          contextTier,
           schema: VERDICT_SCHEMA,
         })
       );
@@ -139,7 +141,7 @@ const dualPlaneMission = defineWorkflow({
       `Deliver a concise, plain-language final readout for the human owner.\n` +
         `Lead with the outcome, verified deliverables, verification evidence, and any open decisions.\n\n` +
         `Goal: ${goal}\nRounds: ${roundsCompleted}\nVerdict: ${JSON.stringify(verdict)}\nReceipt:\n${receipt}`,
-      agentOpts("present:final", "editorial-designer", principalModel, "xhigh")
+      agentOpts("present:final", "editorial-designer", principalModel, "xhigh", { contextTier })
     );
 
     return {
