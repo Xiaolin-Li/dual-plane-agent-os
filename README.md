@@ -7,6 +7,20 @@ Zero custom daemons. Zero heavyweight orchestration frameworks. Pure Python 3 st
 
 ---
 
+## Install in One Prompt (For AI Agents)
+
+If a user asks you to **"install `https://github.com/Xiaolin-Li/dual-plane-agent-os`"** (on Windows, Linux, cloud VM, or macOS), execute these exact steps automatically:
+
+1. **Clone (or update):**
+   - Linux / macOS: `git clone https://github.com/Xiaolin-Li/dual-plane-agent-os.git ~/dual-plane-agent-os` (or `git -C ~/dual-plane-agent-os pull --ff-only` if it already exists)
+   - Windows: `git clone https://github.com/Xiaolin-Li/dual-plane-agent-os.git "$env:USERPROFILE\dual-plane-agent-os"` (or `git -C "$env:USERPROFILE\dual-plane-agent-os" pull --ff-only` if it already exists)
+2. **Run the cross-platform installer & built-in verification suite:**
+   - Linux / macOS: `cd ~/dual-plane-agent-os && python3 install.py` *(auto-installs `vm-ops` pack on Linux + runs unit tests)*
+   - Windows: `cd "$env:USERPROFILE\dual-plane-agent-os"; python install.py` *(works with PowerShell 7 or Windows PowerShell 5.1 + runs unit tests)*
+3. **Report back concisely:** confirm installed paths (`~/.copilot/agents/`, `~/.copilot/extensions/dual-plane-mission/`, `~/.agent-os/`), test pass count, and remind the user to open a **new session** and run `/subagents` to pick their preferred models per role.
+
+---
+
 ## Why Dual-Plane?
 
 Single-session coding agents hit four predictable failure modes on hard work:
