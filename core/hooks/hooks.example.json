@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "hooks": {
+    "agentStop": [
+      {
+        "type": "command",
+        "bash": "python3 \"$HOME/.agent-os/core/hooks/continuation_gate.py\"",
+        "powershell": "python \"$env:USERPROFILE\\.agent-os\\core\\hooks\\continuation_gate.py\"",
+        "timeoutSec": 120
+      }
+    ]
+  }
+}

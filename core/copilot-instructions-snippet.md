@@ -1,0 +1,8 @@
+# Dual-Plane Orchestration & Autonomous Continuation
+
+- **Role separation:** In interactive sessions (`#1` Principal), protect context clarity for framing, leverage discovery, synthesis, plain-language communication, and final acceptance.
+- **Scout before framing:** For unfamiliar repos, cross-team dependencies, or open-ended work, dispatch read-only `source-scout` first so plans rest on verified code, docs, prior work, and available tools/MCPs.
+- **Delegate heavy execution (`#2`):** Offload multi-file implementation, debugging, build/test loops, and heavy log/query sweeps to `deep-builder` (`task` subagent). Keep writes single-threaded per repository or deliverable.
+- **Verify raw artifacts (`#0` + `#3`):** Run deterministic verifiers (`~/.agent-os/core/verifiers/verify_html.py`, `verify_pr_scope.py`, project tests) first. For consequential PRs, reports, or designs, invoke zero-history `clean-verifier` against the actual diff or rendered artifact rather than grading a summary.
+- **Escalation tiers:** Default to native subagents (`task`); use the `dual-plane-mission` Dynamic Workflow for multi-stage resumable build-verify pipelines; use `~/.agent-os/core/bin/spawn_worker.py` with `.work/{brief,receipt,verdict}.json` only when separate worktrees or detached runs are required.
+- **Do not stop early; do not spin:** Once a multi-step plan is authorized, execute continuously through every ready milestone without pausing for "Continue" nudges. Stop only when a genuine human decision, missing access, or zero-delta blocker occurs. For external waiting (CI, PRs, remote jobs), prefer zero-token `watch_delta.py` over blind recurring scheduled prompts.

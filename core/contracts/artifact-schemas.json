@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Dual-Plane Agent OS — 3-File Artifact Contract",
+  "description": "Minimal cross-session and cross-harness handoff schemas for brief.json, receipt.json, and verdict.json.",
+  "$defs": {
+    "brief": {
+      "type": "object",
+      "required": ["mission_id", "outcome", "work_dir", "acceptance_checks"],
+      "additionalProperties": false,
+      "properties": {
+        "mission_id": { "type": "string", "minLength": 1 },
+        "created_utc": { "type": "string" },
+        "outcome": { "type": "string", "minLength": 1 },
+        "audience": { "type": "string" },
+        "work_dir": { "type": "string", "minLength": 1 },
+        "non_goals": { "type": "array", "items": { "type": "string" } },
+        "grounded_sources": { "type": "array", "items": { "type": "string" } },
+        "acceptance_checks": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "max_rounds": { "type": "integer", "minimum": 1, "maximum": 5 },
+        "profile": { "type": "string" },
+        "model": { "type": "string" }
+      }
+    },
+    "receipt": {
+      "type": "object",
+      "required": ["mission_id", "round", "status", "deliverables", "checks_executed"],
+      "additionalProperties": false,
+      "properties": {
+        "mission_id": { "type": "string", "minLength": 1 },
+        "round": { "type": "integer", "minimum": 1 },
+        "completed_utc": { "type": "string" },
+        "status": { "type": "string", "enum": ["completed", "partial", "blocked"] },
+        "deliverables": { "type": "array", "items": { "type": "string" } },
+        "commits_or_prs": { "type": "array", "items": { "type": "string" } },
+        "checks_executed": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["command", "exit_code"],
+            "properties": {
+              "command": { "type": "string" },
+              "exit_code": { "type": "integer" },
+              "summary": { "type": "string" }
+            }
+          }
+        },
+        "verified_facts": { "type": "array", "items": { "type": "string" } },
+        "open_unknowns": { "type": "array", "items": { "type": "string" } },
+        "state_fingerprint": { "type": "string" }
+      }
+    },
+    "verdict": {
+      "type": "object",
+      "required": ["mission_id", "round", "status", "checks_run", "defects"],
+      "additionalProperties": false,
+      "properties": {
+        "mission_id": { "type": "string", "minLength": 1 },
+        "round": { "type": "integer", "minimum": 1 },
+        "evaluated_utc": { "type": "string" },
+        "status": { "type": "string", "enum": ["PASS", "REVISE", "ESCALATE"] },
+        "checks_run": { "type": "array", "items": { "type": "string" } },
+        "defects": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["severity", "location", "issue", "fix"],
+            "properties": {
+              "severity": { "type": "string", "enum": ["high", "medium", "low"] },
+              "location": { "type": "string" },
+              "issue": { "type": "string" },
+              "fix": { "type": "string" }
+            }
+          }
+        },
+        "residual_risks": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}
