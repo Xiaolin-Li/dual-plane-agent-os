@@ -22,10 +22,10 @@ function chief {
   _agent_os_run_cli -CliArgs $all
 }
 
-# Plane 2 Deep Builder (#2): GPT-6.2 Astra · Extra High · Long Context (1M)
+# Plane 2 Deep Builder (#2): Gemini 4 Neon · High · Long Context (override via AGENT_OS_BUILDER_MODEL)
 function eng {
-  $m = if ($env:AGENT_OS_BUILDER_MODEL) { $env:AGENT_OS_BUILDER_MODEL } else { 'gpt-6.2-astra' }
-  $all = @('--model', $m, '--reasoning-effort', 'xhigh', '--context', 'long_context', '--yolo') + $args
+  $m = if ($env:AGENT_OS_BUILDER_MODEL) { $env:AGENT_OS_BUILDER_MODEL } else { 'gemini-4-neon' }
+  $all = @('--model', $m, '--reasoning-effort', 'high', '--context', 'long_context', '--yolo') + $args
   _agent_os_run_cli -CliArgs $all
 }
 

@@ -333,10 +333,11 @@ class TestCleanInstall(unittest.TestCase):
             settings = json.loads((home / ".copilot" / "settings.json").read_text(encoding="utf-8"))
             self.assertEqual(settings["effortLevel"], "xhigh")
             self.assertEqual(settings["contextTier"], "long_context")
-            self.assertEqual(settings["subagents"]["agents"]["deep-builder"]["model"], "gpt-6.2-astra")
+            self.assertEqual(settings["subagents"]["agents"]["deep-builder"]["model"], "gemini-4-neon")
             self.assertEqual(settings["subagents"]["agents"]["deep-builder"]["contextTier"], "long_context")
             self.assertEqual(settings["subagents"]["agents"]["editorial-designer"]["model"], "gemini-4-neon")
-            self.assertEqual(settings["subagents"]["agents"]["source-scout"]["model"], "gpt-6.2-sol")
+            self.assertEqual(settings["subagents"]["agents"]["source-scout"]["model"], "gemini-4-neon")
+            self.assertEqual(settings["subagents"]["agents"]["clean-verifier"]["model"], "gpt-6.2-astra")
             self.assertTrue(settings["subagents"]["agents"]["rubber-duck"]["autoInvoke"])
 
             # Verify launchers.ps1 loads cleanly and exposes chief, eng, cockpit, wt-new

@@ -17,7 +17,7 @@ If a user asks you to **"install `https://github.com/Xiaolin-Li/dual-plane-agent
 2. **Run the cross-platform installer & built-in verification suite:**
    - Linux / macOS: `cd ~/dual-plane-agent-os && python3 install.py` *(installs agents, workflow, verifiers, default heterogeneous models, `chief`/`eng`/`cockpit`/`wt-new` shell launchers, `vm-ops` pack on Linux, and runs unit tests)*
    - Windows: `cd "$env:USERPROFILE\dual-plane-agent-os"; python install.py` *(works with PowerShell 7 or Windows PowerShell 5.1, wires `chief`/`eng`/`cockpit`/`wt-new` into PowerShell `$PROFILE`, configures default models, and runs unit tests)*
-3. **Verify model compatibility on this machine:** Check your runtime's available model list. Default models are `gemini-4-neon` (`#1` Principal & `editorial-designer`, `xhigh`, `long_context`), `gpt-6.2-astra` (`#2` `deep-builder` / `general-purpose` / `task` & `#3` `clean-verifier` / `code-review` / `rubber-duck`, `xhigh`, `long_context`), and `gpt-6.2-sol` (`source-scout` / `explore`, `long_context`). Only if the user's account lacks one of those IDs, substitute the closest available frontier model in `~/.copilot/settings.json`.
+3. **Verify model compatibility on this machine:** Check your runtime's available model list. Default models are `gemini-4-neon` (`#1` Principal & `editorial-designer` at `xhigh`, `#2` `deep-builder` / `general-purpose` / `task` / `source-scout` at `high`, `explore` at `medium`, all `long_context`) and `gpt-6.2-astra` reserved strictly for zero-history cross-family critics (`#3` `clean-verifier` / `code-review` / `rubber-duck`, `xhigh`, `long_context`). Only if the user's account lacks one of those IDs, substitute the closest available frontier model in `~/.copilot/settings.json`.
 4. **Report back concisely:** confirm installed paths, test pass count, configured models, and tell the user to open a **new terminal** and type **`chief`** (or **`eng`** / **`cockpit`**).
 
 ---
@@ -27,9 +27,9 @@ If a user asks you to **"install `https://github.com/Xiaolin-Li/dual-plane-agent
 | Command / Role | Default Model | Effort & Context | Purpose |
 |---|---|---|---|
 | **`chief`** (`#1` Principal + `editorial-designer`) | `gemini-4-neon` | `xhigh` · `long_context` (983K) | Interactive framing, synthesis, writing taste, HTML & acceptance |
-| **`eng`** (`#2` `deep-builder`, `general-purpose`, `task`) | `gpt-6.2-astra` | `xhigh` · `long_context` (1M) | Deep multi-file coding, debugging, builds & tests |
-| **`#3` Clean Critic** (`clean-verifier`, `code-review`, `rubber-duck` `autoInvoke: true`) | `gpt-6.2-astra` | `xhigh` · `long_context` (1M) | Independent zero-history defect review |
-| **Fast Read-Only Scout** (`source-scout`, `explore`) | `gpt-6.2-sol` | `high` / `medium` · `long_context` (1M) | Fast parallel repo/doc/web recon |
+| **`eng`** (`#2` `deep-builder`, `general-purpose`, `task`) | `gemini-4-neon` | `high` · `long_context` (983K) | Focused multi-file coding, debugging, builds & tests |
+| **Fast Read-Only Scout** (`source-scout`, `explore`) | `gemini-4-neon` | `high` / `medium` · `long_context` (983K) | Fast parallel repo/doc/web recon |
+| **`#3` Clean Critic** (`clean-verifier`, `code-review`, `rubber-duck` `autoInvoke: true`) | `gpt-6.2-astra` | `xhigh` · `long_context` (1M) | Independent zero-history cross-family defect review |
 | **`cockpit`** | Local Python CLI | — | Generates & opens `~/.agent-os/cockpit.html` for all projects & deliverables |
 | **`wt-new <repo> <branch>`** | Local Git helper | — | Creates isolated git worktrees under `~/wt/` (outside workspace roots) |
 
@@ -73,7 +73,7 @@ pwsh -File .\install.ps1
 ```
 
 ### Customize Model Routing (Optional)
-Out of the box, `install.py` configures **`gemini-4-neon`** (`xhigh`, `long_context` 983K) for `#1` Principal / `editorial-designer`, **`gpt-6.2-astra`** (`xhigh`, `long_context` 1M) for `#2` `deep-builder` & `#3` `clean-verifier` / `rubber-duck`, and **`gpt-6.2-sol`** (`long_context` 1M) for `source-scout` / `explore`. To customize models for another account, run `/subagents` inside Copilot CLI or pass `--models my-models.json` (`-Models` on Windows) based on `core/models.default.json`.
+Out of the box, `install.py` configures **`gemini-4-neon`** (`long_context` 983K) for `#1` Principal & `editorial-designer` (`xhigh`), `#2` `deep-builder` / `general-purpose` / `task` / `source-scout` (`high`), and `explore` (`medium`), while reserving **`gpt-6.2-astra`** (`xhigh`, `long_context` 1M) strictly for zero-history cross-family verification (`#3` `clean-verifier` / `code-review` / `rubber-duck`). To customize models for another account, run `/subagents` inside Copilot CLI or pass `--models my-models.json` (`-Models` on Windows) based on `core/models.default.json`.
 
 ---
 

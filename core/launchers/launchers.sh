@@ -19,10 +19,10 @@ chief() {
   _agent_os_run_cli --model "$m" --reasoning-effort xhigh --context long_context --yolo "$@"
 }
 
-# Plane 2 Deep Builder (#2): GPT-6.2 Astra · Extra High · Long Context (1M)
+# Plane 2 Deep Builder (#2): Gemini 4 Neon · High · Long Context (override via AGENT_OS_BUILDER_MODEL)
 eng() {
-  local m="${AGENT_OS_BUILDER_MODEL:-gpt-6.2-astra}"
-  _agent_os_run_cli --model "$m" --reasoning-effort xhigh --context long_context --yolo "$@"
+  local m="${AGENT_OS_BUILDER_MODEL:-gemini-4-neon}"
+  _agent_os_run_cli --model "$m" --reasoning-effort high --context long_context --yolo "$@"
 }
 
 # Unified Mission & Deliverable Cockpit (scans current directory by default)
