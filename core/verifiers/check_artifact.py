@@ -19,6 +19,20 @@ ENUMS: dict[tuple[str, str], set[str]] = {
     ("verdict", "status"): {"PASS", "REVISE", "ESCALATE"},
 }
 
+DEFECT_SEVERITIES: set[str] = {"high", "medium", "low"}
+
+
+def _is_nonempty_str(value: object) -> bool:
+    return isinstance(value, str) and len(value.strip()) > 0
+
+
+def _is_pos_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def _is_strict_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
 
 def validate_artifact(kind: str, path: pathlib.Path) -> list[str]:
     errors: list[str] = []
@@ -37,6 +51,9 @@ def validate_artifact(kind: str, path: pathlib.Path) -> list[str]:
         if field not in data or data[field] is None:
             errors.append(f"Missing required field '{field}'")
 
+    if "mission_id" in data and data["mission_id"] is not None and not _is_nonempty_str(data["mission_id"]):
+        errors.append("'mission_id' must be a non-empty string")
+
     enum_key = (kind, "status")
     if enum_key in ENUMS and data.get("status") not in ENUMS[enum_key]:
         errors.append(
@@ -44,26 +61,70 @@ def validate_artifact(kind: str, path: pathlib.Path) -> list[str]:
         )
 
     if kind == "brief":
+        if "outcome" in data and data["outcome"] is not None and not _is_nonempty_str(data["outcome"]):
+            errors.append("'outcome' must be a non-empty string")
+        if "work_dir" in data and data["work_dir"] is not None and not _is_nonempty_str(data["work_dir"]):
+            errors.append("'work_dir' must be a non-empty string")
         checks = data.get("acceptance_checks")
-        if not isinstance(checks, list) or len(checks) == 0:
-            errors.append("'acceptance_checks' must be a non-empty list")
+        if not isinstance(checks, list) or len(checks) == 0 or not all(_is_nonempty_str(c) for c in checks):
+            errors.append("'acceptance_checks' must be a non-empty list of non-empty strings")
     elif kind == "receipt":
+        if "round" in data and data["round"] is not None and not _is_pos_int(data["round"]):
+            errors.append("'round' must be an integer >= 1")
+        deliverables = data.get("deliverables")
+        if deliverables is not None and (
+            not isinstance(deliverables, list) or not all(_is_nonempty_str(d) for d in deliverables)
+        ):
+            errors.append("'deliverables' must be a list of non-empty strings")
         checks = data.get("checks_executed")
         if not isinstance(checks, list):
             errors.append("'checks_executed' must be a list")
         else:
+            valid_checks: list[dict] = []
             for idx, item in enumerate(checks):
-                if not isinstance(item, dict) or "command" not in item or "exit_code" not in item:
-                    errors.append(f"checks_executed[{idx}] must include 'command' and 'exit_code'")
+                if (
+                    not isinstance(item, dict)
+                    or not _is_nonempty_str(item.get("command"))
+                    or not _is_strict_int(item.get("exit_code"))
+                ):
+                    errors.append(
+                        f"checks_executed[{idx}] must include non-empty string 'command' and integer 'exit_code'"
+                    )
+                else:
+                    valid_checks.append(item)
+            if data.get("status") == "completed":
+                if len(valid_checks) == 0:
+                    errors.append("A 'completed' receipt must record at least one executed check")
+                elif any(c["exit_code"] != 0 for c in valid_checks):
+                    errors.append("A 'completed' receipt cannot have failing checks (exit_code != 0)")
     elif kind == "verdict":
+        if "round" in data and data["round"] is not None and not _is_pos_int(data["round"]):
+            errors.append("'round' must be an integer >= 1")
+        checks_run = data.get("checks_run")
+        if checks_run is not None and (
+            not isinstance(checks_run, list) or not all(_is_nonempty_str(c) for c in checks_run)
+        ):
+            errors.append("'checks_run' must be a list of non-empty strings")
         defects = data.get("defects")
         if not isinstance(defects, list):
             errors.append("'defects' must be a list")
         else:
+            high_defects = 0
             for idx, d in enumerate(defects):
-                for req in ("severity", "location", "issue", "fix"):
-                    if not isinstance(d, dict) or req not in d:
-                        errors.append(f"defects[{idx}] missing '{req}'")
+                if not isinstance(d, dict):
+                    errors.append(f"defects[{idx}] must be an object")
+                    continue
+                if d.get("severity") not in DEFECT_SEVERITIES:
+                    errors.append(
+                        f"defects[{idx}].severity must be one of {sorted(DEFECT_SEVERITIES)}"
+                    )
+                elif d.get("severity") == "high":
+                    high_defects += 1
+                for req in ("location", "issue", "fix"):
+                    if not _is_nonempty_str(d.get(req)):
+                        errors.append(f"defects[{idx}].{req} must be a non-empty string")
+            if data.get("status") == "PASS" and high_defects > 0:
+                errors.append("A 'PASS' verdict cannot contain high-severity defects")
 
     return errors
 

@@ -7,9 +7,29 @@ const VERDICT_SCHEMA = {
   properties: {
     status: { type: "string", enum: ["PASS", "REVISE", "ESCALATE"] },
     summary: { type: "string" },
-    defects: { type: "string" },
+    defects: {
+      type: "array",
+      items: {
+        type: "object",
+        required: ["severity", "location", "issue", "fix"],
+        additionalProperties: false,
+        properties: {
+          severity: { type: "string", enum: ["high", "medium", "low"] },
+          location: { type: "string" },
+          issue: { type: "string" },
+          fix: { type: "string" },
+        },
+      },
+    },
   },
 };
+
+function formatDefects(defects) {
+  if (!Array.isArray(defects) || defects.length === 0) return "";
+  return defects
+    .map((d) => `- [${d.severity}] ${d.location}: ${d.issue} (fix: ${d.fix})`)
+    .join("\n");
+}
 
 function agentOpts(label, agent, model, reasoningEffort, extra = {}) {
   const opts = { label, ...extra };
@@ -98,10 +118,10 @@ const dualPlaneMission = defineWorkflow({
     for (let round = 1; round <= maxRounds; round++) {
       roundsCompleted = round;
       ctx.phase("Build");
-      const priorDefects =
-        verdict && verdict.defects
-          ? `\nFix these verified defects from round ${round - 1}:\n${verdict.defects}\n`
-          : "";
+      const defectList = verdict ? formatDefects(verdict.defects) : "";
+      const priorDefects = defectList
+        ? `\nFix these verified defects from round ${round - 1}:\n${defectList}\n`
+        : "";
 
       receipt = await ctx.agent(
         `Execute this Build Brief inside ${workDir}. Keep scope surgical and run real verification commands.${priorDefects}\n` +
@@ -118,7 +138,7 @@ const dualPlaneMission = defineWorkflow({
         `You have zero shared history with the builder. Independently inspect the raw files, git diff, test outputs, or rendered artifacts in ${workDir}.\n` +
           `Original Goal: ${goal}\n` +
           `Builder Receipt (treat claims as hypotheses until verified):\n${receipt}\n\n` +
-          `Return JSON with status (PASS | REVISE | ESCALATE), concise summary, and concrete defects with file/line + required fix (empty string if PASS).`,
+          `Return JSON with status (PASS | REVISE | ESCALATE), concise summary, and defects as an array of { severity (high|medium|low), location, issue, fix } objects (empty array [] if PASS).`,
         agentOpts(`verify:r${round}`, "clean-verifier", verifierModel, "xhigh", {
           contextTier,
           schema: VERDICT_SCHEMA,
@@ -127,7 +147,7 @@ const dualPlaneMission = defineWorkflow({
 
       if (!verdict) {
         ctx.log(`Verifier returned null on round ${round}; escalating.`);
-        verdict = { status: "ESCALATE", summary: "Verifier returned no structured verdict.", defects: "" };
+        verdict = { status: "ESCALATE", summary: "Verifier returned no structured verdict.", defects: [] };
         break;
       }
       ctx.log(`Round ${round} verdict: ${verdict.status} — ${verdict.summary}`);

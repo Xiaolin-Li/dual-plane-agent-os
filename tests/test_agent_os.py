@@ -110,6 +110,68 @@ class TestArtifactContract(unittest.TestCase):
             spin_errs = check_artifact.check_progress_delta(r1, r2)
             self.assertTrue(any("Zero state delta" in e for e in spin_errs))
 
+    def test_rejects_bad_completed_receipt_and_inconsistent_verdict(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            bad_rec = d / "bad_receipt.json"
+            bad_rec.write_text(
+                json.dumps(
+                    {
+                        "mission_id": "   ",
+                        "round": -1,
+                        "status": "completed",
+                        "deliverables": ["a.py"],
+                        "checks_executed": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            errs = "\n".join(check_artifact.validate_artifact("receipt", bad_rec))
+            self.assertIn("mission_id", errs)
+            self.assertIn("round", errs)
+            self.assertIn("at least one executed check", errs)
+
+            fail_rec = d / "fail_completed.json"
+            fail_rec.write_text(
+                json.dumps(
+                    {
+                        "mission_id": "m-1",
+                        "round": True,
+                        "status": "completed",
+                        "deliverables": ["a.py"],
+                        "checks_executed": [{"command": "pytest", "exit_code": 1}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            errs2 = "\n".join(check_artifact.validate_artifact("receipt", fail_rec))
+            self.assertIn("round", errs2)
+            self.assertIn("failing checks", errs2)
+
+            bad_verdict = d / "bad_verdict.json"
+            bad_verdict.write_text(
+                json.dumps(
+                    {
+                        "mission_id": "m-1",
+                        "round": 1,
+                        "status": "PASS",
+                        "checks_run": ["pytest"],
+                        "defects": [
+                            {"severity": "high", "location": "a.py:1", "issue": "crash", "fix": "handle null"}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            errs3 = "\n".join(check_artifact.validate_artifact("verdict", bad_verdict))
+            self.assertIn("high-severity defects", errs3)
+
+            wf_src = (REPO_ROOT / "core" / "workflows" / "dual-plane-mission" / "extension.mjs").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn('type: "array"', wf_src)
+            self.assertIn('required: ["severity", "location", "issue", "fix"]', wf_src)
+
 
 class TestVerifyPrScope(unittest.TestCase):
     def test_detects_secret_and_validates_clean_repo(self) -> None:
