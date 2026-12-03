@@ -49,6 +49,66 @@ def detect_harness(preferred: str) -> str:
     raise RuntimeError("No supported CLI harness found on PATH (copilot, claude, or codex).")
 
 
+def _clean_setting(val: object) -> str | None:
+    if isinstance(val, str):
+        s = val.strip()
+        if s and s != "inherit":
+            return s
+    return None
+
+
+def resolve_copilot_builder_defaults(
+    role: str = "deep-builder",
+    *,
+    copilot_home: pathlib.Path | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Read (model, effort, context_tier) from settings.json -> models.default.json.
+
+    Returns None for any field set to 'inherit' so sentinel values are never passed to CLI flags.
+    """
+    ch = copilot_home
+    if ch is None:
+        env_ch = os.environ.get("COPILOT_HOME", "").strip()
+        ch = pathlib.Path(env_ch).expanduser() if env_ch else (pathlib.Path.home() / ".copilot")
+
+    settings_path = ch / "settings.json"
+    s_agents: dict = {}
+    s_ctx: str | None = None
+    if settings_path.exists():
+        try:
+            sdata = json.loads(settings_path.read_text(encoding="utf-8"))
+            s_agents = (sdata.get("subagents") or {}).get("agents") or {}
+            s_ctx = _clean_setting(sdata.get("contextTier"))
+        except Exception:
+            pass
+
+    if role in s_agents and isinstance(s_agents[role], dict):
+        rcfg = s_agents[role]
+        return (
+            _clean_setting(rcfg.get("model")),
+            _clean_setting(rcfg.get("effortLevel")),
+            _clean_setting(rcfg.get("contextTier")) or s_ctx,
+        )
+
+    for preset_cand in (
+        SCRIPT_DIR.parent / "models.default.json",
+        pathlib.Path.home() / ".agent-os" / "core" / "models.default.json",
+        pathlib.Path.home() / ".agent-os" / "models.default.json",
+    ):
+        if preset_cand.exists():
+            try:
+                pdata = json.loads(preset_cand.read_text(encoding="utf-8"))
+                pcfg = ((pdata.get("subagents") or {}).get("agents") or {}).get(role) or {}
+                return (
+                    _clean_setting(pcfg.get("model")),
+                    _clean_setting(pcfg.get("effortLevel")),
+                    _clean_setting(pcfg.get("contextTier")) or _clean_setting(pdata.get("contextTier")),
+                )
+            except Exception:
+                pass
+    return None, None, "long_context"
+
+
 def build_command(
     harness: str,
     *,
@@ -57,28 +117,34 @@ def build_command(
     effort: str | None,
     agent: str | None,
     session_id: str,
+    context_tier: str | None = "long_context",
 ) -> list[str]:
+    clean_model = _clean_setting(model)
+    clean_effort = _clean_setting(effort)
+    clean_ctx = _clean_setting(context_tier)
+
     if harness == "copilot":
         cmd = ["copilot", "-p", prompt, "--yolo"]
-        if model:
-            cmd += ["--model", model]
-        if effort:
-            cmd += ["--reasoning-effort", effort]
-        cmd += ["--context", "long_context"]
+        if clean_model:
+            cmd += ["--model", clean_model]
+        if clean_effort:
+            cmd += ["--reasoning-effort", clean_effort]
+        if clean_ctx:
+            cmd += ["--context", clean_ctx]
         if agent:
             cmd += ["--agent", agent]
         return cmd
 
     if harness == "claude":
         cmd = ["claude", "-p", prompt, "--dangerously-skip-permissions"]
-        if model:
-            cmd += ["--model", model]
+        if clean_model:
+            cmd += ["--model", clean_model]
         return cmd
 
     if harness == "codex":
         cmd = ["codex", "exec", prompt]
-        if model:
-            cmd += ["--model", model]
+        if clean_model:
+            cmd += ["--model", clean_model]
         return cmd
 
     raise ValueError(f"Unsupported harness: {harness}")
@@ -98,8 +164,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--brief", required=True, type=pathlib.Path, help="Path to brief.json")
     parser.add_argument("--receipt", type=pathlib.Path, default=None, help="Output receipt.json path")
     parser.add_argument("--harness", choices=["auto", "copilot", "claude", "codex"], default="auto")
-    parser.add_argument("--model", type=str, default=None, help="Optional model ID override")
-    parser.add_argument("--effort", type=str, default="xhigh", help="Reasoning effort override (Copilot CLI)")
+    parser.add_argument("--model", type=str, default=None, help="Optional explicit model ID override")
+    parser.add_argument("--effort", type=str, default=None, help="Reasoning effort override (Copilot CLI)")
     parser.add_argument("--agent", type=str, default="deep-builder", help="Agent persona name (Copilot CLI)")
     parser.add_argument("--dry-run", action="store_true", help="Validate brief and print command without running")
     parser.add_argument("--timeout", type=int, default=3600)
@@ -115,18 +181,30 @@ def main(argv: list[str] | None = None) -> int:
     brief = json.loads(brief_path.read_text(encoding="utf-8"))
     work_dir = pathlib.Path(brief["work_dir"]).resolve()
     receipt_path = (args.receipt or (brief_path.parent / "receipt.json")).resolve()
-    model = args.model or brief.get("model") or "gpt-6.2-astra"
     session_id = str(uuid.uuid4())
-
     harness = detect_harness(args.harness)
+
+    explicit_model = _clean_setting(args.model) or _clean_setting(brief.get("model"))
+    if harness == "copilot":
+        def_model, def_effort, def_ctx = resolve_copilot_builder_defaults(args.agent or "deep-builder")
+        model = explicit_model or def_model
+        effort = _clean_setting(args.effort) or def_effort
+        context_tier = def_ctx
+    else:
+        # Never feed Copilot model IDs from settings.json into Claude or Codex harnesses.
+        model = explicit_model
+        effort = _clean_setting(args.effort)
+        context_tier = None
+
     prompt = compose_worker_prompt(brief_path, receipt_path)
     cmd = build_command(
         harness,
         prompt=prompt,
         model=model,
-        effort=args.effort,
+        effort=effort,
         agent=args.agent,
         session_id=session_id,
+        context_tier=context_tier,
     )
 
     plan = {

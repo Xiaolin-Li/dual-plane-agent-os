@@ -135,7 +135,7 @@
 <body>
 <div class="wrap">
   <div class="topbar">
-    <div class="brand">Dual-Plane Agent OS · v2.1</div>
+    <div class="brand">Dual-Plane Agent OS · v2.2</div>
     <nav class="topnav" aria-label="Handbook navigation">
       <a href="#why">Why It Works</a>
       <a href="#architecture">Architecture</a>
@@ -250,20 +250,20 @@
         <p>Tell any AI agent <code>install https://github.com/Xiaolin-Li/dual-plane-agent-os</code>, or run directly on Linux / Cloud VM / macOS:</p>
 <pre><code>git clone https://github.com/Xiaolin-Li/dual-plane-agent-os.git ~/dual-plane-agent-os
 cd ~/dual-plane-agent-os &amp;&amp; python3 install.py</code></pre>
-        <p>Installs the 4 agents, writing skill, Dynamic Workflow, Plane-0 verifiers, Mission Cockpit, default heterogeneous models (<code>gemini-4-neon</code> 983K for <code>#1</code>, <code>gpt-6.2-astra</code> 1M for <code>#2</code>/<code>#3</code>, <code>gpt-6.2-sol</code> 1M for scouts), 1-word shell launchers (<code>chief</code>, <code>eng</code>, <code>cockpit</code>, <code>wt-new</code> in <code>~/.bashrc</code>/<code>~/.zshrc</code>), and <code>vm-ops</code> disk preflight on Linux.</p>
+        <p>Installs the 4 agents, writing skill (with 3-tier Register Matrix), bounded 2-pass Dynamic Workflow, Plane-0 verifiers, Mission Cockpit, default routing (<code>gemini-forward</code>, plus built-in <code>split-eng</code> preset), 1-word launchers (<code>chief</code>, <code>eng</code>, <code>agent-os-preset</code>, <code>cockpit</code>, <code>wt-new</code>), and <code>vm-ops</code> disk preflight on Linux.</p>
       </div>
 
       <div class="tab-panel" id="i-win">
         <p>Tell any AI agent <code>install https://github.com/Xiaolin-Li/dual-plane-agent-os</code>, or run in PowerShell 5.1 / 7:</p>
 <pre><code>git clone https://github.com/Xiaolin-Li/dual-plane-agent-os.git "$env:USERPROFILE\dual-plane-agent-os"
 cd "$env:USERPROFILE\dual-plane-agent-os"; python install.py</code></pre>
-        <p>Automatically configures <code>~/.copilot/settings.json</code> with default models and wires <code>chief</code>, <code>eng</code>, <code>cockpit</code>, and <code>wt-new</code> into your PowerShell <code>$PROFILE</code>. Open a new terminal and type <code>chief</code>.</p>
+        <p>Safely merges <code>~/.copilot/settings.json</code> (preserving explicit user overrides), upgrades managed instructions cleanly, and wires <code>chief</code>, <code>eng</code>, <code>agent-os-preset</code>, <code>cockpit</code>, and <code>wt-new</code> into your PowerShell <code>$PROFILE</code>.</p>
       </div>
 
       <div class="tab-panel" id="i-test">
         <p><code>install.py</code> runs the full verification suite automatically, or invoke it manually anytime:</p>
 <pre><code>python3 -m unittest discover -s tests -v</code></pre>
-        <p>Open a new terminal and type <code>chief</code> to launch Plane 1 (<code>gemini-4-neon</code> <code>xhigh</code> <code>long_context</code>), <code>eng</code> for Plane 2 (<code>gpt-6.2-astra</code> <code>xhigh</code> <code>long_context</code>), or <code>cockpit</code> for your Mission Board. Run <code>/subagents</code> anytime to customize models.</p>
+        <p>Open a new terminal and type <code>chief</code> (<code>#1</code> Principal), <code>eng</code> (follows <code>deep-builder</code> in <code>~/.copilot/settings.json</code>), <code>agent-os-preset</code> (inspect or switch between <code>gemini-forward</code> and <code>split-eng</code>), or <code>cockpit</code>.</p>
       </div>
     </div>
   </section>

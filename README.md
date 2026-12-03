@@ -11,29 +11,30 @@ Zero custom daemons. Zero heavyweight orchestration frameworks. Pure Python 3 st
 
 If a user asks you to **"install `https://github.com/Xiaolin-Li/dual-plane-agent-os`"** (on Windows, Linux, cloud VM, or macOS), execute these exact steps automatically so everything works out of the box:
 
-1. **Clone (or update):**
-   - Linux / macOS: `git clone https://github.com/Xiaolin-Li/dual-plane-agent-os.git ~/dual-plane-agent-os` (or `git -C ~/dual-plane-agent-os pull --ff-only` if it already exists)
-   - Windows: `git clone https://github.com/Xiaolin-Li/dual-plane-agent-os.git "$env:USERPROFILE\dual-plane-agent-os"` (or `git -C "$env:USERPROFILE\dual-plane-agent-os" pull --ff-only` if it already exists)
+1. **Clone (or fast-forward update — stop on dirty tree):**
+   - Linux / macOS: `git clone https://github.com/Xiaolin-Li/dual-plane-agent-os.git ~/dual-plane-agent-os` (or `git -C ~/dual-plane-agent-os pull --ff-only` if it already exists; if `pull --ff-only` fails, stop and report instead of installing a stale checkout)
+   - Windows: `git clone https://github.com/Xiaolin-Li/dual-plane-agent-os.git "$env:USERPROFILE\dual-plane-agent-os"` (or `git -C "$env:USERPROFILE\dual-plane-agent-os" pull --ff-only` if it already exists; stop if it fails)
 2. **Run the cross-platform installer & built-in verification suite:**
-   - Linux / macOS: `cd ~/dual-plane-agent-os && python3 install.py` *(installs agents, workflow, verifiers, default heterogeneous models, `chief`/`eng`/`cockpit`/`wt-new` shell launchers, `vm-ops` pack on Linux, and runs unit tests)*
-   - Windows: `cd "$env:USERPROFILE\dual-plane-agent-os"; python install.py` *(works with PowerShell 7 or Windows PowerShell 5.1, wires `chief`/`eng`/`cockpit`/`wt-new` into PowerShell `$PROFILE`, configures default models, and runs unit tests)*
-3. **Verify model compatibility on this machine:** Check your runtime's available model list. Default models are `gemini-4-neon` (`#1` Principal & `editorial-designer` at `xhigh`, `#2` `deep-builder` / `general-purpose` / `task` / `source-scout` at `high`, `explore` at `medium`, all `long_context`) and `gpt-6.2-astra` reserved strictly for zero-history cross-family critics (`#3` `clean-verifier` / `code-review` / `rubber-duck`, `xhigh`, `long_context`). Only if the user's account lacks one of those IDs, substitute the closest available frontier model in `~/.copilot/settings.json`.
-4. **Report back concisely:** confirm installed paths, test pass count, configured models, and tell the user to open a **new terminal** and type **`chief`** (or **`eng`** / **`cockpit`**).
+   - Linux / macOS: `cd ~/dual-plane-agent-os && python3 install.py` *(installs agents, workflow, verifiers, presets, `chief`/`eng`/`agent-os-preset`/`cockpit`/`wt-new` shell launchers, `vm-ops` pack on Linux, and runs unit tests)*
+   - Windows: `cd "$env:USERPROFILE\dual-plane-agent-os"; python install.py` *(works with PowerShell 7 or Windows PowerShell 5.1, wires launchers into `$PROFILE`, preserves existing custom models, and runs unit tests)*
+3. **Verify model compatibility on this machine:** Check your runtime's available model list. The default preset (`gemini-forward`) uses `gemini-4-neon` (`#1` Principal & `editorial-designer` at `xhigh`, `#2` `deep-builder` / `general-purpose` / `task` / `source-scout` at `high`, `explore` at `medium`, all `long_context`) and reserves `gpt-6.2-astra` (`xhigh`, `long_context`) for author-blind zero-history critics (`#3` `clean-verifier` / `code-review` / `rubber-duck`). A heavy-engineering preset (`split-eng`: `gpt-6.2-astra` `#2/#3`, `gpt-6.2-sol` scouts) is built in — switch anytime with `agent-os-preset split-eng` or `agent-os-preset gemini-forward`. Only substitute models in `~/.copilot/settings.json` if the account lacks one of those IDs.
+4. **Report back concisely:** confirm installed paths, test pass count, active preset (`agent-os-preset`), and tell the user to open a **new terminal** and type **`chief`** (or **`eng`** / **`agent-os-preset`** / **`cockpit`**).
 
 ---
 
 ## Default Models & 1-Word Shell Launchers (Ready Out of the Box)
 
-| Command / Role | Default Model | Effort & Context | Purpose |
+| Command / Role | Default (`gemini-forward`) | Alt (`split-eng`) | Purpose |
 |---|---|---|---|
-| **`chief`** (`#1` Principal + `editorial-designer`) | `gemini-4-neon` | `xhigh` · `long_context` (983K) | Interactive framing, synthesis, writing taste, HTML & acceptance |
-| **`eng`** (`#2` `deep-builder`, `general-purpose`, `task`) | `gemini-4-neon` | `high` · `long_context` (983K) | Focused multi-file coding, debugging, builds & tests |
-| **Fast Read-Only Scout** (`source-scout`, `explore`) | `gemini-4-neon` | `high` / `medium` · `long_context` (983K) | Fast parallel repo/doc/web recon |
-| **`#3` Clean Critic** (`clean-verifier`, `code-review`, `rubber-duck` `autoInvoke: true`) | `gpt-6.2-astra` | `xhigh` · `long_context` (1M) | Independent zero-history cross-family defect review |
-| **`cockpit`** | Local Python CLI | — | Generates & opens `~/.agent-os/cockpit.html` for all projects & deliverables |
-| **`wt-new <repo> <branch>`** | Local Git helper | — | Creates isolated git worktrees under `~/wt/` (outside workspace roots) |
+| **`chief`** (`#1` Principal + `editorial-designer`) | `gemini-4-neon` (`xhigh` · 983K) | `gemini-4-neon` (`xhigh` · 983K) | Interactive framing, synthesis, writing taste, HTML & acceptance |
+| **`eng`** (`#2` `deep-builder`, `general-purpose`, `task`) | `gemini-4-neon` (`high` · 983K) | `gpt-6.2-astra` (`xhigh` · 1M) | Follows `deep-builder` in `~/.copilot/settings.json` automatically |
+| **Read-Only Scout** (`source-scout`, `explore`) | `gemini-4-neon` (`high`/`medium`) | `gpt-6.2-sol` (`high`/`medium`) | Fast parallel repo/doc/web recon |
+| **`#3` Clean Critic** (`clean-verifier`, `code-review`, `rubber-duck`) | `gpt-6.2-astra` (`xhigh` · 1M) | `gpt-6.2-astra` (`xhigh` · 1M) | Author-blind zero-history 2-pass defect verification |
+| **`agent-os-preset [list\|<name>]`** | Built-in CLI | Built-in CLI | Inspect active routing or switch presets cleanly (`~/.copilot/settings.json` is the sole runtime source of truth) |
+| **`cockpit`** | Local Python CLI | Local Python CLI | Generates `~/.agent-os/cockpit.html` for all projects & deliverables |
+| **`wt-new <repo> <branch>`** | Local Git helper | Local Git helper | Creates isolated git worktrees under `~/wt/` (outside workspace roots) |
 
-*(Override anytime via `/subagents`, `--models my-models.json`, or env vars `AGENT_OS_PRINCIPAL_MODEL`, `AGENT_OS_BUILDER_MODEL`, `AGENT_OS_CLI`.)*
+*(Manual `/subagents` edits always win on normal reinstalls; `agent-os-preset` reports `custom` whenever settings differ from a built-in preset. Optional personal tone samples live in `~/.agent-os/voice.md` — 100% optional, read on demand by `editorial-designer`.)*
 
 ---
 

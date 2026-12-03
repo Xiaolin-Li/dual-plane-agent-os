@@ -1,5 +1,5 @@
 # core/launchers/launchers.ps1 — Portable 1-word PowerShell launchers for Dual-Plane Agent OS.
-# Dot-sourced from $PROFILE by install.ps1. Works on Windows PowerShell 5.1 and PowerShell 7+.
+# Dot-sourced from $PROFILE by install.ps1. Compatible with Windows PowerShell 5.1 and PowerShell 7+.
 # Override defaults via env vars: AGENT_OS_PRINCIPAL_MODEL, AGENT_OS_BUILDER_MODEL, AGENT_OS_CLI.
 
 function _agent_os_run_cli {
@@ -15,28 +15,85 @@ function _agent_os_run_cli {
   }
 }
 
-# Plane 1 Principal (#1): Gemini 4 Neon · Extra High · Long Context (983K)
+function _agent_os_python {
+  if ($env:AGENT_OS_PYTHON -and (Test-Path $env:AGENT_OS_PYTHON)) { return $env:AGENT_OS_PYTHON }
+  foreach ($cand in @('python', 'python3')) {
+    $cmd = Get-Command $cand -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+  }
+  return 'python'
+}
+
+function _agent_os_read_role {
+  param(
+    [string]$Role = 'deep-builder',
+    [string]$FallbackModel = 'gemini-4-neon',
+    [string]$FallbackEffort = 'high',
+    [string]$FallbackContext = 'long_context'
+  )
+  $copilotHome = if ($env:COPILOT_HOME) { $env:COPILOT_HOME } else { Join-Path $env:USERPROFILE '.copilot' }
+  $settingsPath = Join-Path $copilotHome 'settings.json'
+  $res = @{ model = $FallbackModel; effort = $FallbackEffort; context = $FallbackContext }
+  if (-not (Test-Path $settingsPath)) { return $res }
+  try {
+    $data = Get-Content -Path $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($data.contextTier -and $data.contextTier -ne 'inherit') { $res.context = [string]$data.contextTier }
+    $agents = $null
+    if ($data.subagents -and $data.subagents.agents) { $agents = $data.subagents.agents }
+    if ($agents -and $agents.PSObject.Properties[$Role]) {
+      $rcfg = $agents.PSObject.Properties[$Role].Value
+      if ($rcfg.model -eq 'inherit') { $res.model = $null }
+      elseif ($rcfg.model) { $res.model = [string]$rcfg.model }
+      if ($rcfg.effortLevel -eq 'inherit') { $res.effort = $null }
+      elseif ($rcfg.effortLevel) { $res.effort = [string]$rcfg.effortLevel }
+      if ($rcfg.contextTier -eq 'inherit') { $res.context = $null }
+      elseif ($rcfg.contextTier) { $res.context = [string]$rcfg.contextTier }
+    }
+  } catch { }
+  return $res
+}
+
+# Plane 1 Principal (#1): zero-overhead launch (Gemini 4 Neon · Extra High · Long Context)
 function chief {
   $m = if ($env:AGENT_OS_PRINCIPAL_MODEL) { $env:AGENT_OS_PRINCIPAL_MODEL } else { 'gemini-4-neon' }
   $all = @('--model', $m, '--reasoning-effort', 'xhigh', '--context', 'long_context', '--yolo') + $args
   _agent_os_run_cli -CliArgs $all
 }
 
-# Plane 2 Deep Builder (#2): Gemini 4 Neon · High · Long Context (override via AGENT_OS_BUILDER_MODEL)
+# Plane 2 Deep Builder (#2): follows deep-builder routing in ~/.copilot/settings.json
 function eng {
-  $m = if ($env:AGENT_OS_BUILDER_MODEL) { $env:AGENT_OS_BUILDER_MODEL } else { 'gemini-4-neon' }
-  $all = @('--model', $m, '--reasoning-effort', 'high', '--context', 'long_context', '--yolo') + $args
-  _agent_os_run_cli -CliArgs $all
+  $cfg = _agent_os_read_role -Role 'deep-builder' -FallbackModel 'gemini-4-neon' -FallbackEffort 'high' -FallbackContext 'long_context'
+  $m = if ($env:AGENT_OS_BUILDER_MODEL) { $env:AGENT_OS_BUILDER_MODEL } else { $cfg.model }
+  $cliArgs = @()
+  if ($m) { $cliArgs += @('--model', $m) }
+  if ($cfg.effort) { $cliArgs += @('--reasoning-effort', $cfg.effort) }
+  if ($cfg.context) { $cliArgs += @('--context', $cfg.context) }
+  $cliArgs += @('--yolo') + $args
+  _agent_os_run_cli -CliArgs $cliArgs
+}
+
+# Inspect or switch Dual-Plane Agent OS model presets (updates ~/.copilot/settings.json cleanly)
+function agent-os-preset {
+  $py = _agent_os_python
+  $script = Join-Path $env:USERPROFILE '.agent-os\core\bin\set_models.py'
+  if ($args.Count -eq 0) {
+    & $py $script status
+  } elseif ($args[0] -in @('status', 'list', 'apply', '-h', '--help')) {
+    & $py $script @args
+  } else {
+    & $py $script apply @args
+  }
 }
 
 # Unified Mission & Deliverable Cockpit (scans current directory by default)
 function cockpit {
+  $py = _agent_os_python
   $out = Join-Path $env:USERPROFILE '.agent-os\cockpit.html'
   $script = Join-Path $env:USERPROFILE '.agent-os\core\bin\cockpit.py'
   if ($args.Count -gt 0) {
-    python $script --html $out @args
+    & $py $script --html $out @args
   } else {
-    python $script --roots (Get-Location).Path --html $out
+    & $py $script --roots (Get-Location).Path --html $out
   }
   if ($LASTEXITCODE -eq 0 -and (Test-Path $out)) {
     Write-Output "Cockpit ready: file:///$($out -replace '\\','/')"

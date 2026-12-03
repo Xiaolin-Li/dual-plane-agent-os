@@ -1,0 +1,25 @@
+{
+  "_comment": "Split-engineering preset (Gemini 4 Neon for #1 Principal & Editorial; GPT-6.2 Astra 1M for #2 Builder & #3 Independent Verifier; GPT-6.2 Sol 1M for fast read-only scouts).",
+  "preset": "split-eng",
+  "effortLevel": "xhigh",
+  "contextTier": "long_context",
+  "footer": {
+    "showModelEffort": true
+  },
+  "principalModel": "gemini-4-neon",
+  "subagents": {
+    "maxConcurrency": 4,
+    "contextManagementTools": true,
+    "agents": {
+      "explore":            { "model": "gpt-6.2-sol",   "effortLevel": "medium", "contextTier": "long_context" },
+      "task":               { "model": "gpt-6.2-astra", "effortLevel": "high",   "contextTier": "long_context" },
+      "general-purpose":    { "model": "gpt-6.2-astra", "effortLevel": "xhigh",  "contextTier": "long_context" },
+      "code-review":        { "model": "gpt-6.2-astra", "effortLevel": "xhigh",  "contextTier": "long_context" },
+      "rubber-duck":        { "model": "gpt-6.2-astra", "effortLevel": "xhigh",  "contextTier": "long_context", "autoInvoke": true },
+      "source-scout":       { "model": "gpt-6.2-sol",   "effortLevel": "high",   "contextTier": "long_context" },
+      "deep-builder":       { "model": "gpt-6.2-astra", "effortLevel": "xhigh",  "contextTier": "long_context" },
+      "clean-verifier":     { "model": "gpt-6.2-astra", "effortLevel": "xhigh",  "contextTier": "long_context" },
+      "editorial-designer": { "model": "gemini-4-neon", "effortLevel": "xhigh",  "contextTier": "long_context" }
+    }
+  }
+}

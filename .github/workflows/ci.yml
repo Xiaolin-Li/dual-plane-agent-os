@@ -35,10 +35,12 @@ jobs:
           test -f "$TMP_HOME/.copilot/agents/deep-builder.agent.md"
           test -f "$TMP_HOME/.copilot/extensions/dual-plane-mission/extension.mjs"
           test -f "$TMP_HOME/.agent-os/core/bin/cockpit.py"
+          test -f "$TMP_HOME/.agent-os/core/bin/set_models.py"
+          test -f "$TMP_HOME/.agent-os/core/bin/sync_instructions.py"
           test -f "$TMP_HOME/.agent-os/core/launchers/launchers.sh"
           test -f "$TMP_HOME/.agent-os/packs/vm-ops/vm_preflight.sh"
-          grep -q "dual-plane-agent-os core launchers" "$TMP_HOME/.bashrc"
-          bash -c "source '$TMP_HOME/.agent-os/core/launchers/launchers.sh' && type chief eng cockpit wt-new >/dev/null"
+          grep -q "dual-plane-agent-os launchers" "$TMP_HOME/.bashrc"
+          bash -c "HOME='$TMP_HOME' source '$TMP_HOME/.agent-os/core/launchers/launchers.sh' && type chief eng agent-os-preset cockpit wt-new >/dev/null && agent-os-preset list >/dev/null"
 
   verify-windows:
     runs-on: windows-latest

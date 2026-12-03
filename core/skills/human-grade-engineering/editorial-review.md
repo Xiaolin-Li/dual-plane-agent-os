@@ -16,6 +16,22 @@ Use the user's actual questions and previous corrections as evidence. A section
 called "Executive summary" is useful only if it gives the reader the answer.
 Do not let a database schema or a renderer's available fields determine the prose.
 
+## Match register to the medium
+
+Pick one register before drafting; do not write a colleague message like a legal spec:
+
+| Register | Audience &amp; Medium | Shape &amp; Depth |
+|---|---|---|
+| **Peer Ping / Email** | Colleague or partner team (chat, short email) | Start with who you are / context in 1 line, state the issue and concrete ask in 1 short paragraph per point, move logs/code details to links. |
+| **Executive Brief / Newsletter** | Leaders or broad stakeholders | Lead with the user/business outcome in 2–3 lines; put numbers in cards or a small table; keep methodology in a collapsible section or appendix. |
+| **Tech Spec / Cockpit** | Engineers implementing or auditing | Open with a 2-sentence plain-language summary, then supply exact schemas, thresholds, file paths, and verification commands below. |
+
+**Peer Ping exemplar (avoid internal-jargon walls):**
+- *Avoid:* `Canary: /Health skips FormatA/FormatB and per-box traffic is low, so execute a synthetic .fmtA/.fmtB probe on the first patched host post-recycle.`
+- *Prefer:* `Our health endpoint does not test FormatA/FormatB files, so after the first box restarts we will run one quick test file of each type to confirm the fix.`
+
+If the user keeps an optional personal `~/.agent-os/voice.md` with 2–3 real writing samples, read it on demand and mirror its cadence and directness.
+
 ## Draft from the facts, not from weak sentences
 
 When a passage is repeatedly rejected, set it aside. Reconstruct the explanation

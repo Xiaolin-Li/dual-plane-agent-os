@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # core/launchers/launchers.sh — Portable 1-word bash/zsh launchers for Dual-Plane Agent OS.
-# Sourced from ~/.bashrc / ~/.zshrc by install.sh.
+# Sourced from ~/.bashrc / ~/.bash_profile / ~/.zshrc by install.sh.
 # Override defaults via env vars: AGENT_OS_PRINCIPAL_MODEL, AGENT_OS_BUILDER_MODEL, AGENT_OS_CLI.
 
 _agent_os_run_cli() {
@@ -13,26 +13,94 @@ _agent_os_run_cli() {
   fi
 }
 
-# Plane 1 Principal (#1): Gemini 4 Neon · Extra High · Long Context (983K)
+_agent_os_python() {
+  if [ -n "${AGENT_OS_PYTHON:-}" ] && [ -x "${AGENT_OS_PYTHON}" ]; then
+    printf '%s' "$AGENT_OS_PYTHON"
+    return 0
+  fi
+  local cand
+  for cand in python3 python; do
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys; assert sys.version_info >= (3, 9)" >/dev/null 2>&1; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  done
+  printf '%s' "python3"
+}
+
+# Plane 1 Principal (#1): zero-overhead launch (Gemini 4 Neon · Extra High · Long Context)
 chief() {
   local m="${AGENT_OS_PRINCIPAL_MODEL:-gemini-4-neon}"
   _agent_os_run_cli --model "$m" --reasoning-effort xhigh --context long_context --yolo "$@"
 }
 
-# Plane 2 Deep Builder (#2): Gemini 4 Neon · High · Long Context (override via AGENT_OS_BUILDER_MODEL)
+# Plane 2 Deep Builder (#2): follows deep-builder routing in ~/.copilot/settings.json
 eng() {
-  local m="${AGENT_OS_BUILDER_MODEL:-gemini-4-neon}"
-  _agent_os_run_cli --model "$m" --reasoning-effort high --context long_context --yolo "$@"
+  local py copilot_home settings_file parsed m eff ctx
+  py="$(_agent_os_python)"
+  copilot_home="${COPILOT_HOME:-$HOME/.copilot}"
+  settings_file="$copilot_home/settings.json"
+  m="gemini-4-neon"
+  eff="high"
+  ctx="long_context"
+
+  if [ -f "$settings_file" ] && command -v "$py" >/dev/null 2>&1; then
+    parsed="$("$py" - "$settings_file" <<'PY' 2>/dev/null || true
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+d = json.loads(p.read_text(encoding="utf-8"))
+a = ((d.get("subagents") or {}).get("agents") or {}).get("deep-builder") or {}
+def norm(v, fb):
+    if v == "inherit": return ""
+    return v.strip() if isinstance(v, str) and v.strip() else fb
+print("M=" + norm(a.get("model"), "gemini-4-neon"))
+print("E=" + norm(a.get("effortLevel"), "high"))
+print("C=" + norm(a.get("contextTier"), norm(d.get("contextTier"), "long_context")))
+PY
+)"
+    if [ -n "$parsed" ]; then
+      m="$(printf '%s\n' "$parsed" | sed -n 's/^M=//p')"
+      eff="$(printf '%s\n' "$parsed" | sed -n 's/^E=//p')"
+      ctx="$(printf '%s\n' "$parsed" | sed -n 's/^C=//p')"
+    fi
+  fi
+
+  if [ -n "${AGENT_OS_BUILDER_MODEL:-}" ]; then
+    m="$AGENT_OS_BUILDER_MODEL"
+  fi
+
+  local cli_args=()
+  [ -n "$m" ] && cli_args+=(--model "$m")
+  [ -n "$eff" ] && cli_args+=(--reasoning-effort "$eff")
+  [ -n "$ctx" ] && cli_args+=(--context "$ctx")
+  cli_args+=(--yolo "$@")
+  _agent_os_run_cli "${cli_args[@]}"
+}
+
+# Inspect or switch Dual-Plane Agent OS model presets (updates ~/.copilot/settings.json cleanly)
+agent-os-preset() {
+  local py script
+  py="$(_agent_os_python)"
+  script="$HOME/.agent-os/core/bin/set_models.py"
+  if [ "$#" -eq 0 ]; then
+    "$py" "$script" status
+  elif [ "$1" = "status" ] || [ "$1" = "list" ] || [ "$1" = "apply" ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+    "$py" "$script" "$@"
+  else
+    "$py" "$script" apply "$@"
+  fi
 }
 
 # Unified Mission & Deliverable Cockpit (scans current directory by default)
 cockpit() {
-  local out="$HOME/.agent-os/cockpit.html"
-  local script="$HOME/.agent-os/core/bin/cockpit.py"
+  local py out script
+  py="$(_agent_os_python)"
+  out="$HOME/.agent-os/cockpit.html"
+  script="$HOME/.agent-os/core/bin/cockpit.py"
   if [ "$#" -gt 0 ]; then
-    python3 "$script" --html "$out" "$@"
+    "$py" "$script" --html "$out" "$@"
   else
-    python3 "$script" --roots "$PWD" --html "$out"
+    "$py" "$script" --roots "$PWD" --html "$out"
   fi
   echo "Cockpit ready: file://$out"
 }

@@ -1,12 +1,12 @@
 {
-  "_comment": "Default heterogeneous frontier routing preset (Gemini 4 Neon for #1 Principal, Builders & Scouts; GPT-6.2 Astra 1M reserved strictly for zero-history cross-family Verifiers & Critics). Override via /subagents or pass --models <file>.",
+  "_comment": "Default Gemini-forward preset (Gemini 4 Neon for #1 Principal, Builders & Scouts; GPT-6.2 Astra 1M reserved strictly for zero-history cross-family Verifiers & Critics). Switch anytime with `agent-os-preset split-eng` or `/subagents`.",
+  "preset": "gemini-forward",
   "effortLevel": "xhigh",
   "contextTier": "long_context",
   "footer": {
     "showModelEffort": true
   },
   "principalModel": "gemini-4-neon",
-  "builderModel": "gemini-4-neon",
   "subagents": {
     "maxConcurrency": 4,
     "contextManagementTools": true,

@@ -44,11 +44,11 @@ Explanations and learning guides use this baseline without a decision template.
 
 ## Write like an experienced teammate
 
-For reader-facing documents, executive summaries and slides, read and apply
-[the editorial review workflow](editorial-review.md) before drafting or revising.
-It separates the reader's argument, factual support, presentation and mechanical
-checks. Repeated writing rejection requires a different drafting approach, not
-another pass over synonyms or another unqualified claim of quality.
+For reader-facing documents, emails, team messages, executive summaries, and slides,
+match the **register** to the audience (Peer Ping/Email, Executive Brief, or Tech Spec)
+using [the editorial review workflow](editorial-review.md) — and if the user maintains an
+optional personal `~/.agent-os/voice.md`, match its tone. Repeated writing rejection requires
+a different drafting approach, not another pass over synonyms or another unqualified claim of quality.
 
 - Start from the reader's question and existing knowledge. Give a decision directly;
   develop an explanation through the actions and causes the reader needs to understand.
