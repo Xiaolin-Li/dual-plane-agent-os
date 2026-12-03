@@ -148,7 +148,7 @@ class TestVerifyHtml(unittest.TestCase):
         except ImportError:
             self.skipTest("Playwright not installed")
         with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
+            root = pathlib.Path(td).resolve()
             tall, small = [root / parent / "index.html" for parent in ("tall", "small")]
             tall.parent.mkdir()
             small.parent.mkdir()
@@ -1007,7 +1007,7 @@ class TestCleanInstall(unittest.TestCase):
 
     def test_incomplete_payload_fails_before_any_target_mutation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
+            root = pathlib.Path(td).resolve()
             script = root / "scripts/install_payload.py"
             script.parent.mkdir()
             shutil.copyfile(REPO_ROOT / "scripts" / script.name, script)
