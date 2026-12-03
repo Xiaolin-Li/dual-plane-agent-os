@@ -6,8 +6,11 @@ on:
   pull_request:
 
 jobs:
-  verify-ubuntu:
-    runs-on: ubuntu-latest
+  verify:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -16,40 +19,18 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Run unit tests
-        run: python3 -m unittest discover -s tests -v
-      - name: Verify START-HERE.html
-        run: python3 core/verifiers/verify_html.py START-HERE.html
+      - name: Enable browser checks
+        run: python -m pip install playwright
+      - name: Run unit and isolated upgrade tests
+        run: python -m unittest discover -s tests -v
+      - name: Verify START-HERE.html with the runner's browser
+        run: python core/verifiers/verify_html.py --render --require-render --strict-warnings START-HERE.html
       - name: Check Dynamic Workflow JS syntax
-        run: node --check core/workflows/dual-plane-mission/extension.mjs
+        run: node --check optional/workflows/dual-plane-mission/extension.mjs
       - name: Check bash script syntax
+        if: runner.os == 'Linux'
         run: |
           bash -n install.sh
           bash -n core/launchers/launchers.sh
           bash -n packs/vm-ops/vm_preflight.sh
           bash -n packs/vm-ops/run_background.sh
-      - name: Test clean-room Linux install
-        run: |
-          TMP_HOME="$(mktemp -d)"
-          bash install.sh --pack vm-ops --target-home "$TMP_HOME"
-          test -f "$TMP_HOME/.copilot/agents/deep-builder.agent.md"
-          test -f "$TMP_HOME/.copilot/extensions/dual-plane-mission/extension.mjs"
-          test -f "$TMP_HOME/.agent-os/core/bin/cockpit.py"
-          test -f "$TMP_HOME/.agent-os/core/bin/set_models.py"
-          test -f "$TMP_HOME/.agent-os/core/bin/sync_instructions.py"
-          test -f "$TMP_HOME/.agent-os/core/launchers/launchers.sh"
-          test -f "$TMP_HOME/.agent-os/packs/vm-ops/vm_preflight.sh"
-          grep -q "dual-plane-agent-os launchers" "$TMP_HOME/.bashrc"
-          bash -c "HOME='$TMP_HOME' source '$TMP_HOME/.agent-os/core/launchers/launchers.sh' && type chief eng agent-os-preset cockpit wt-new >/dev/null && agent-os-preset list >/dev/null"
-
-  verify-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Run unit tests
-        run: python -m unittest discover -s tests -v
-      - name: Verify START-HERE.html
-        run: python core/verifiers/verify_html.py START-HERE.html

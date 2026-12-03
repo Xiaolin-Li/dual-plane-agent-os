@@ -49,9 +49,7 @@ function resolveRoutingFromDisk(args) {
     ? path.resolve(process.env.COPILOT_HOME)
     : path.join(os.homedir(), ".copilot");
   const settings = readJsonSafe(path.join(copilotHome, "settings.json"));
-  const preset =
-    readJsonSafe(path.join(os.homedir(), ".agent-os", "core", "models.default.json")) ||
-    readJsonSafe(path.join(os.homedir(), ".agent-os", "models.default.json"));
+  const preset = readJsonSafe(path.join(os.homedir(), ".agent-os", "core", "models.default.json"));
 
   const sAgents = (settings && settings.subagents && settings.subagents.agents) || {};
   const pAgents = (preset && preset.subagents && preset.subagents.agents) || {};
@@ -63,13 +61,13 @@ function resolveRoutingFromDisk(args) {
   };
 
   return {
-    principalModel: cleanValue(args.principalModel, pick("editorial-designer", "model", "gemini-4-neon")),
-    principalEffort: cleanValue(args.principalEffort, pick("editorial-designer", "effortLevel", "xhigh")),
-    builderModel: cleanValue(args.builderModel, pick("deep-builder", "model", "gemini-4-neon")),
-    builderEffort: cleanValue(args.builderEffort, pick("deep-builder", "effortLevel", "high")),
+    principalModel: args.principalModel || process.env.AGENT_OS_PRINCIPAL_MODEL || (preset && preset.principalModel) || "gemini-4-neon",
+    principalEffort: args.principalEffort || (settings && settings.effortLevel) || (preset && preset.effortLevel) || "xhigh",
+    builderModel: cleanValue(args.builderModel, pick("deep-builder", "model", "gpt-6.2-astra")),
+    builderEffort: cleanValue(args.builderEffort, pick("deep-builder", "effortLevel", "xhigh")),
     verifierModel: cleanValue(args.verifierModel, pick("clean-verifier", "model", "gpt-6.2-astra")),
     verifierEffort: cleanValue(args.verifierEffort, pick("clean-verifier", "effortLevel", "xhigh")),
-    scoutModel: cleanValue(args.scoutModel, pick("source-scout", "model", "gemini-4-neon")),
+    scoutModel: cleanValue(args.scoutModel, pick("source-scout", "model", "gpt-6.2-sol")),
     scoutEffort: cleanValue(args.scoutEffort, pick("source-scout", "effortLevel", "high")),
     contextTier: cleanValue(
       args.contextTier,
@@ -116,6 +114,7 @@ const dualPlaneMission = defineWorkflow({
         requirePlanApproval: { type: "boolean" },
         maxRounds: { type: "integer" },
         principalModel: { type: "string" },
+        principalEffort: { type: "string" },
         builderModel: { type: "string" },
         verifierModel: { type: "string" },
         scoutModel: { type: "string" },
@@ -231,7 +230,7 @@ const dualPlaneMission = defineWorkflow({
       `Deliver a concise, plain-language final readout for the human owner.\n` +
         `Lead with the outcome, verified deliverables, verification evidence, and any open decisions.\n\n` +
         `Goal: ${goal}\nStatus: ${finalStatus}\nPasses: ${roundsCompleted}\nVerdict: ${JSON.stringify(verdict)}\nReceipt:\n${receipt}`,
-      agentOpts("present:final", "editorial-designer", routing.principalModel, routing.principalEffort, { contextTier })
+      agentOpts("present:final", "editorial-designer", undefined, undefined, { contextTier })
     );
 
     return {

@@ -26,7 +26,7 @@ Pick one register before drafting; do not write a colleague message like a legal
 | **Executive Brief / Newsletter** | Leaders or broad stakeholders | Lead with the user/business outcome in 2–3 lines; put numbers in cards or a small table; keep methodology in a collapsible section or appendix. |
 | **Tech Spec / Cockpit** | Engineers implementing or auditing | Open with a 2-sentence plain-language summary, then supply exact schemas, thresholds, file paths, and verification commands below. |
 
-**Peer Ping exemplar (avoid internal-jargon walls):**
+**Peer Ping exemplar (avoid jargon walls):**
 - *Avoid:* `Canary: /Health skips FormatA/FormatB and per-box traffic is low, so execute a synthetic .fmtA/.fmtB probe on the first patched host post-recycle.`
 - *Prefer:* `Our health endpoint does not test FormatA/FormatB files, so after the first box restarts we will run one quick test file of each type to confirm the fix.`
 
@@ -113,8 +113,6 @@ claim human acceptance.
 
 ## References
 
-- [Microsoft style and voice](https://learn.microsoft.com/en-us/style-guide/top-10-tips-style-voice):
-  lead with the point and use direct, familiar language.
 - [Google technical writing: audience](https://developers.google.com/tech-writing/one/audience):
   account for both the reader's role and proximity to the subject.
 - [Google SRE example postmortem](https://sre.google/sre-book/example-postmortem/):

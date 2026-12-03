@@ -12,6 +12,9 @@ param(
   [string]$Models = '',
   [string]$PythonExe = '',
   [switch]$SyncModels,
+  [switch]$AdoptLegacy,
+  [switch]$WithOptional,
+  [switch]$PruneOptional,
   [switch]$SkipSettingsMerge,
   [switch]$SkipProfile
 )
@@ -25,8 +28,13 @@ $CopilotHome = if ($TargetHome -ne $env:USERPROFILE) {
 } else {
   Join-Path $TargetHome '.copilot'
 }
+if ($CopilotHome -in @('~', '~/', '~\')) {
+  $CopilotHome = $env:USERPROFILE
+} elseif ($CopilotHome -match '^~[\\/]') {
+  $CopilotHome = Join-Path $env:USERPROFILE $CopilotHome.Substring(2)
+}
+$CopilotHome = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CopilotHome)
 $AgentOsHome = Join-Path $TargetHome '.agent-os'
-$ClaudeHome  = Join-Path $TargetHome '.claude'
 $ModelsFile  = if ($Models) { $Models } else { Join-Path $RepoRoot 'core\models.default.json' }
 
 function Resolve-Python {
@@ -46,43 +54,13 @@ function Resolve-Python {
 $Py = Resolve-Python -Explicit $PythonExe
 Write-Output "Installing Dual-Plane Agent OS -> $TargetHome"
 
-# 1. Install 4 portable custom agents into ~/.copilot/agents/ (and ~/.claude/agents/ if Claude exists)
-$agentTargets = @((Join-Path $CopilotHome 'agents'))
-if (Test-Path $ClaudeHome) { $agentTargets += (Join-Path $ClaudeHome 'agents') }
-foreach ($dst in $agentTargets) {
-  New-Item -ItemType Directory -Force -Path $dst | Out-Null
-  Copy-Item (Join-Path $RepoRoot 'core\agents\*.agent.md') $dst -Force
-  Write-Output "  [ok] Agents -> $dst"
-}
-
-# 2. Install human-grade-engineering skill into ~/.copilot/skills/
-$skillDst = Join-Path $CopilotHome 'skills\human-grade-engineering'
-New-Item -ItemType Directory -Force -Path $skillDst | Out-Null
-Copy-Item (Join-Path $RepoRoot 'core\skills\human-grade-engineering\*') $skillDst -Force
-Write-Output "  [ok] Skill  -> $skillDst"
-
-# 3. Install native Copilot CLI Dynamic Workflow extension into ~/.copilot/extensions/
-$extDst = Join-Path $CopilotHome 'extensions\dual-plane-mission'
-New-Item -ItemType Directory -Force -Path $extDst | Out-Null
-Copy-Item (Join-Path $RepoRoot 'core\workflows\dual-plane-mission\extension.mjs') (Join-Path $extDst 'extension.mjs') -Force
-Write-Output "  [ok] Workflow extension -> $extDst"
-
-# 4. Install Plane-0 verifiers, contracts, hooks, launchers, presets, cockpit, and Tier-3 spawner into ~/.agent-os/
-foreach ($sub in @('core\verifiers', 'core\contracts', 'core\bin', 'core\hooks', 'core\launchers')) {
-  $srcDir = Join-Path $RepoRoot $sub
-  $dstDir = Join-Path $AgentOsHome $sub
-  New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
-  Get-ChildItem -Path $srcDir -File | ForEach-Object { Copy-Item $_.FullName $dstDir -Force }
-}
 $coreDst = Join-Path $AgentOsHome 'core'
-New-Item -ItemType Directory -Force -Path $coreDst | Out-Null
-Get-ChildItem -Path (Join-Path $RepoRoot 'core') -Filter 'models.*.json' -File | ForEach-Object {
-  Copy-Item $_.FullName $coreDst -Force
-}
-Copy-Item (Join-Path $RepoRoot 'core\AGENTS.md') (Join-Path $AgentOsHome 'AGENTS.md') -Force
-Copy-Item (Join-Path $RepoRoot 'core\copilot-instructions-snippet.md') (Join-Path $AgentOsHome 'copilot-instructions-snippet.md') -Force
-Copy-Item (Join-Path $RepoRoot 'core\models.default.json') (Join-Path $AgentOsHome 'models.default.json') -Force
-Write-Output "  [ok] Runtime verifiers, presets, cockpit, hooks, launchers & spawner -> $AgentOsHome"
+$payloadArgs = @('--target-home', $TargetHome, '--copilot-home', $CopilotHome)
+if ($WithOptional) { $payloadArgs += '--with-optional' }
+if ($PruneOptional) { $payloadArgs += '--prune-optional' }
+$payload = Join-Path $RepoRoot 'scripts\install_payload.py'
+& $Py -B $payload @payloadArgs
+if ($LASTEXITCODE -ne 0) { throw "Payload installation failed with exit code $LASTEXITCODE" }
 
 # 4b. Safely update marker-managed Dual-Plane block in ~/.copilot/copilot-instructions.md
 $ciPath = Join-Path $CopilotHome 'copilot-instructions.md'
@@ -91,14 +69,22 @@ $syncScript = Join-Path $AgentOsHome 'core\bin\sync_instructions.py'
 & $Py -B $syncScript --target $ciPath --snippet $snippetPath
 if ($LASTEXITCODE -ne 0) { throw "sync_instructions.py failed with exit code $LASTEXITCODE" }
 
-# 5. Safely merge model routing into ~/.copilot/settings.json (fill missing by default; -SyncModels applies preset)
+# 5. Safely merge model routing into ~/.copilot/settings.json (fill missing by default; -AdoptLegacy upgrades untouched legacy; -SyncModels forces preset)
 if (-not $SkipSettingsMerge) {
   $setModelsScript = Join-Path $AgentOsHome 'core\bin\set_models.py'
-  $smArgs = @('-B', $setModelsScript, '--target-home', $TargetHome, '--preset-dir', $coreDst, 'apply', $ModelsFile)
-  if (-not $SyncModels) { $smArgs += '--fill-missing' }
+  $smArgs = @('-B', $setModelsScript, '--copilot-home', $CopilotHome, '--preset-dir', $coreDst, 'apply', $ModelsFile)
+  if ($SyncModels) {
+    # Force-sync all managed routing fields
+  } elseif ($AdoptLegacy) {
+    $smArgs += '--adopt-legacy'
+  } else {
+    $smArgs += '--fill-missing'
+  }
   & $Py @smArgs
   if ($LASTEXITCODE -ne 0) { throw "set_models.py failed with exit code $LASTEXITCODE" }
 }
+& $Py -B $payload @payloadArgs --retire-only
+if ($LASTEXITCODE -ne 0) { throw "Preset cleanup failed with exit code $LASTEXITCODE" }
 
 # 6. Wire 1-word PowerShell launchers (chief, eng, agent-os-preset, cockpit, wt-new) into PS 7 & PS 5.1 profiles
 if (-not $SkipProfile -and $TargetHome -eq $env:USERPROFILE) {
@@ -110,8 +96,9 @@ if (-not $SkipProfile -and $TargetHome -eq $env:USERPROFILE) {
   $profiles = @($PROFILE)
   $docsDir = [Environment]::GetFolderPath('MyDocuments')
   if ($docsDir) {
-    $profiles += (Join-Path $docsDir 'PowerShell\Microsoft.PowerShell_profile.ps1')
-    $profiles += (Join-Path $docsDir 'WindowsPowerShell\Microsoft.PowerShell_profile.ps1')
+    $profileName = Split-Path -Leaf $PROFILE
+    $profiles += (Join-Path (Join-Path $docsDir 'PowerShell') $profileName)
+    $profiles += (Join-Path (Join-Path $docsDir 'WindowsPowerShell') $profileName)
   }
   $uniqueProfiles = $profiles | Where-Object { $_ } | Select-Object -Unique
   foreach ($prof in $uniqueProfiles) {
@@ -127,4 +114,4 @@ if (-not $SkipProfile -and $TargetHome -eq $env:USERPROFILE) {
   }
 }
 
-Write-Output "Install complete! Open a new terminal and type: chief, eng, agent-os-preset, or cockpit."
+Write-Output "Install complete! Open a new terminal and type: chief, eng, or agent-os-preset."

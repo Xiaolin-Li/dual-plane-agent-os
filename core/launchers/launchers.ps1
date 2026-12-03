@@ -1,11 +1,11 @@
-# core/launchers/launchers.ps1 — Portable 1-word PowerShell launchers for Dual-Plane Agent OS.
+# core/launchers/launchers.ps1 - Portable 1-word PowerShell launchers for Dual-Plane Agent OS.
 # Dot-sourced from $PROFILE by install.ps1. Compatible with Windows PowerShell 5.1 and PowerShell 7+.
 # Override defaults via env vars: AGENT_OS_PRINCIPAL_MODEL, AGENT_OS_BUILDER_MODEL, AGENT_OS_CLI.
 
 function _agent_os_run_cli {
   param([string[]]$CliArgs)
   $cli = if ($env:AGENT_OS_CLI) { $env:AGENT_OS_CLI } else { 'copilot' }
-  if ($cli -like '* *') {
+  if ($cli -like '* *' -and -not (Test-Path -LiteralPath $cli -PathType Leaf)) {
     $parts = $cli -split '\s+'
     $exe = $parts[0]
     $prefix = $parts[1..($parts.Length - 1)]
@@ -27,8 +27,8 @@ function _agent_os_python {
 function _agent_os_read_role {
   param(
     [string]$Role = 'deep-builder',
-    [string]$FallbackModel = 'gemini-4-neon',
-    [string]$FallbackEffort = 'high',
+    [string]$FallbackModel = 'gpt-6.2-astra',
+    [string]$FallbackEffort = 'xhigh',
     [string]$FallbackContext = 'long_context'
   )
   $copilotHome = if ($env:COPILOT_HOME) { $env:COPILOT_HOME } else { Join-Path $env:USERPROFILE '.copilot' }
@@ -53,7 +53,7 @@ function _agent_os_read_role {
   return $res
 }
 
-# Plane 1 Principal (#1): zero-overhead launch (Gemini 4 Neon · Extra High · Long Context)
+# Plane 1 Principal (#1): Gemini 4 Neon, extra high, long context
 function chief {
   $m = if ($env:AGENT_OS_PRINCIPAL_MODEL) { $env:AGENT_OS_PRINCIPAL_MODEL } else { 'gemini-4-neon' }
   $all = @('--model', $m, '--reasoning-effort', 'xhigh', '--context', 'long_context', '--yolo') + $args
@@ -62,7 +62,7 @@ function chief {
 
 # Plane 2 Deep Builder (#2): follows deep-builder routing in ~/.copilot/settings.json
 function eng {
-  $cfg = _agent_os_read_role -Role 'deep-builder' -FallbackModel 'gemini-4-neon' -FallbackEffort 'high' -FallbackContext 'long_context'
+  $cfg = _agent_os_read_role -Role 'deep-builder'
   $m = if ($env:AGENT_OS_BUILDER_MODEL) { $env:AGENT_OS_BUILDER_MODEL } else { $cfg.model }
   $cliArgs = @()
   if ($m) { $cliArgs += @('--model', $m) }
@@ -87,9 +87,14 @@ function agent-os-preset {
 
 # Unified Mission & Deliverable Cockpit (scans current directory by default)
 function cockpit {
-  $py = _agent_os_python
   $out = Join-Path $env:USERPROFILE '.agent-os\cockpit.html'
   $script = Join-Path $env:USERPROFILE '.agent-os\core\bin\cockpit.py'
+  if (-not (Test-Path -LiteralPath $script -PathType Leaf)) {
+    Write-Output "Cockpit is optional. Re-run install with --with-optional (-WithOptional on Windows) to enable it."
+    $global:LASTEXITCODE = 1
+    return
+  }
+  $py = _agent_os_python
   if ($args.Count -gt 0) {
     & $py $script --html $out @args
   } else {

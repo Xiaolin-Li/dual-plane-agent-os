@@ -19,10 +19,32 @@ import tempfile
 from datetime import datetime, timezone
 
 ROUTING_FIELDS = ("model", "effortLevel", "contextTier")
-SUMMARY_ROLES = ("deep-builder", "clean-verifier", "source-scout", "editorial-designer", "rubber-duck")
+SUMMARY_ROLES = ("deep-builder", "clean-verifier", "rubber-duck", "code-review",
+                 "general-purpose", "editorial-designer", "source-scout", "explore", "task")
+
+# Frozen routing from the shipped recipes, independent of today's mutable preset files.
+_ASTRA = ("gpt-6.2-astra", "xhigh")
+_GEMINI = ("gemini-4-neon", "high")
+_LEGACY_GEMINI = {
+    "deep-builder": _GEMINI, "general-purpose": _GEMINI, "task": _GEMINI,
+    "source-scout": _GEMINI, "explore": ("gemini-4-neon", "medium"),
+    "editorial-designer": ("gemini-4-neon", "xhigh"), "clean-verifier": _ASTRA,
+    "code-review": _ASTRA, "rubber-duck": _ASTRA,
+}
+LEGACY_SHIPPED_PRESETS = {
+    "v2.2 gemini-forward": _LEGACY_GEMINI,
+    "v2.2 split-eng": {
+        **_LEGACY_GEMINI, "deep-builder": _ASTRA, "general-purpose": _ASTRA,
+        "task": ("gpt-6.2-astra", "high"), "source-scout": ("gpt-6.2-sol", "high"),
+        "explore": ("gpt-6.2-sol", "medium"),
+    },
+}
 
 
-def resolve_copilot_home(target_home: pathlib.Path | None = None) -> pathlib.Path:
+def resolve_copilot_home(target_home: pathlib.Path | None = None,
+                         copilot_home: pathlib.Path | None = None) -> pathlib.Path:
+    if copilot_home is not None:
+        return copilot_home.expanduser()
     if target_home is not None:
         return target_home / ".copilot"
     env_home = os.environ.get("COPILOT_HOME", "").strip()
@@ -40,7 +62,6 @@ def discover_presets(extra_dirs: list[pathlib.Path] | None = None) -> dict[str, 
     search_dirs.extend([
         script_core,
         pathlib.Path.home() / ".agent-os" / "core",
-        pathlib.Path.home() / ".agent-os",
     ])
 
     found: dict[str, pathlib.Path] = {}
@@ -49,11 +70,16 @@ def discover_presets(extra_dirs: list[pathlib.Path] | None = None) -> dict[str, 
             continue
         for p in sorted(d.glob("models.*.json")):
             stem = p.name[len("models.") : -len(".json")]
+            if stem == "split-eng":
+                continue
+            fallback = "balanced" if stem == "default" else stem
             try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                name = str(data.get("preset") or ("gemini-forward" if stem == "default" else stem))
-            except Exception:
-                name = "gemini-forward" if stem == "default" else stem
+                data = json.loads(p.read_text(encoding="utf-8-sig"))
+                name = str(data.get("preset") or fallback)
+            except (OSError, ValueError, AttributeError):
+                continue
+            if name == "split-eng" or (stem == "default" and name == "gemini-forward"):
+                continue
             found.setdefault(name, p)
             if stem == "default":
                 found.setdefault("default", p)
@@ -61,20 +87,22 @@ def discover_presets(extra_dirs: list[pathlib.Path] | None = None) -> dict[str, 
 
 
 def load_preset(name_or_path: str, presets: dict[str, pathlib.Path]) -> tuple[str, dict]:
-    cand = pathlib.Path(name_or_path)
-    if cand.is_file():
-        data = json.loads(cand.read_text(encoding="utf-8"))
-        _validate_preset(data, str(cand))
-        pname = str(data.get("preset") or cand.stem.replace("models.", ""))
-        return pname, data
-    if name_or_path in presets:
-        p = presets[name_or_path]
-        data = json.loads(p.read_text(encoding="utf-8"))
-        _validate_preset(data, str(p))
-        pname = str(data.get("preset") or name_or_path)
-        return pname, data
-    available = sorted({k for k in presets if k != "default"})
-    raise ValueError(f"Unknown preset '{name_or_path}'. Available: {', '.join(available) or '(none)'}")
+    cand = pathlib.Path(name_or_path).expanduser()
+    retired_path = pathlib.PureWindowsPath(name_or_path).name == "models.split-eng.json"
+    if name_or_path == "split-eng" or (retired_path and not cand.exists()):
+        print("Note: 'split-eng' was promoted to the default 'balanced' preset "
+              "(general-purpose and editorial-designer now use gemini-4-neon high).", file=sys.stderr)
+        name_or_path = "balanced"
+        cand = presets[name_or_path]
+    elif not cand.is_file():
+        if name_or_path not in presets:
+            available = sorted(k for k in presets if k != "default")
+            raise ValueError(f"Unknown preset '{name_or_path}'. Available: {', '.join(available) or '(none)'}")
+        cand = presets[name_or_path]
+    data = json.loads(cand.read_text(encoding="utf-8-sig"))
+    _validate_preset(data, str(cand))
+    fallback = "balanced" if cand.name == "models.default.json" else cand.stem.removeprefix("models.")
+    return str(data.get("preset") or fallback), data
 
 
 def _validate_preset(data: object, source: str) -> None:
@@ -92,7 +120,7 @@ def _atomic_write_json(path: pathlib.Path, content: str, prev_stat: tuple[int, i
     """Write JSON atomically only if content changed; abort on concurrent modification."""
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
-        cur_raw = path.read_text(encoding="utf-8")
+        cur_raw = path.read_text(encoding="utf-8-sig")
         if cur_raw == content:
             return False
         st = path.stat()
@@ -118,14 +146,18 @@ def apply_preset(
     preset: dict,
     *,
     sync_existing: bool = False,
+    adopt_legacy: bool = False,
 ) -> tuple[bool, list[str]]:
     """Merge preset into settings.json.
 
     sync_existing=False (--fill-missing, used by ordinary install):
       Fills ONLY missing keys/fields. Preserves explicit user models (including explicit
       'inherit'), effort levels, context tiers, autoInvoke, and unknown fields.
+    adopt_legacy=True (--adopt-legacy):
+      Atomically upgrades untouched shipped legacy presets to the target preset;
+      otherwise behaves strictly like --fill-missing and preserves all user edits.
     sync_existing=True (used by `agent-os-preset <name>` and `install --sync-models`):
-      Updates ONLY routing fields (model, effortLevel, contextTier) per preset role,
+      Updates top-level effort/context and routing fields (model, effortLevel, contextTier) per preset role,
       plus autoInvoke only if absent; preserves all unrelated settings and unknown keys.
     """
     prev_stat: tuple[int, int] | None = None
@@ -133,7 +165,7 @@ def apply_preset(
     if settings_path.exists():
         st = settings_path.stat()
         prev_stat = (st.st_mtime_ns, st.st_size)
-        raw = settings_path.read_text(encoding="utf-8").strip()
+        raw = settings_path.read_text(encoding="utf-8-sig").strip()
         if raw:
             parsed = json.loads(raw)
             if not isinstance(parsed, dict):
@@ -143,10 +175,18 @@ def apply_preset(
     before = copy.deepcopy(data)
     changes: list[str] = []
 
-    data.setdefault("experimental", True)
-    data.setdefault("showReasoning", True)
-    data.setdefault("effortLevel", preset.get("effortLevel", "xhigh"))
-    data.setdefault("contextTier", preset.get("contextTier", "long_context"))
+    # Do not rewrite an untouched migration candidate for unrelated UI defaults.
+    was_legacy = _legacy_preset(before)
+    effective_sync = sync_existing or (adopt_legacy and was_legacy is not None)
+    if effective_sync or not was_legacy:
+        data.setdefault("experimental", True)
+        data.setdefault("showReasoning", True)
+    for field, fallback in (("effortLevel", "xhigh"), ("contextTier", "long_context")):
+        if effective_sync and field in preset and data.get(field) != preset[field]:
+            changes.append(f"{field}: {data.get(field, '<unset>')} -> {preset[field]}")
+            data[field] = preset[field]
+        else:
+            data.setdefault(field, preset.get(field, fallback))
     footer = data.setdefault("footer", {})
     if isinstance(footer, dict):
         footer.setdefault("showModelEffort", preset.get("footer", {}).get("showModelEffort", True))
@@ -170,7 +210,7 @@ def apply_preset(
 
         old_sig = f"{cur.get('model')} ({cur.get('effortLevel', 'default')}, {cur.get('contextTier', 'default')})"
         role_changed = False
-        if sync_existing:
+        if effective_sync:
             for field in ROUTING_FIELDS:
                 if field in target and cur.get(field) != target[field]:
                     cur[field] = target[field]
@@ -189,6 +229,12 @@ def apply_preset(
             new_sig = f"{cur.get('model')} ({cur.get('effortLevel', 'default')}, {cur.get('contextTier', 'default')})"
             changes.append(f"{role}: {old_sig} -> {new_sig}")
 
+    # Keep sparse custom routing distinguishable on future installs too. Never
+    # manufacture an "untouched shipped preset" by filling its missing fields.
+    if not effective_sync and before and not was_legacy and _legacy_preset(data) and not _legacy_preset(preset):
+        print("Preserved sparse custom settings: filling missing fields would make them look like a legacy preset.",
+              file=sys.stderr)
+        return False, []
     if data == before and settings_path.exists():
         return False, []
 
@@ -197,10 +243,29 @@ def apply_preset(
     return wrote, changes
 
 
+def _legacy_preset(data: dict) -> str | None:
+    """Only mark untouched managed settings as safe for automatic adoption."""
+    sub, footer = data.get("subagents"), data.get("footer")
+    if not isinstance(sub, dict) or not isinstance(footer, dict):
+        return None
+    if not (data.get("effortLevel") == "xhigh" and data.get("contextTier") == "long_context"
+            and footer.get("showModelEffort") is True
+            and data.get("principalModel", "gemini-4-neon") == "gemini-4-neon"
+            and sub.get("maxConcurrency") == 4 and sub.get("contextManagementTools") is True):
+        return None
+    for label, routing in LEGACY_SHIPPED_PRESETS.items():
+        expected = {role: dict(model=model, effortLevel=effort, contextTier="long_context")
+                    for role, (model, effort) in routing.items()}
+        expected["rubber-duck"]["autoInvoke"] = True
+        if sub.get("agents") == expected:
+            return f"legacy ({label})"
+    return None
+
+
 def detect_status(settings_path: pathlib.Path, presets: dict[str, pathlib.Path]) -> dict[str, object]:
     data: dict = {}
     if settings_path.exists():
-        raw = settings_path.read_text(encoding="utf-8").strip()
+        raw = settings_path.read_text(encoding="utf-8-sig").strip()
         if raw:
             data = json.loads(raw)
 
@@ -212,11 +277,13 @@ def detect_status(settings_path: pathlib.Path, presets: dict[str, pathlib.Path])
     named_presets = sorted({k: v for k, v in presets.items() if k != "default"}.items())
     for pname, ppath in named_presets:
         try:
-            pdata = json.loads(ppath.read_text(encoding="utf-8"))
+            pdata = json.loads(ppath.read_text(encoding="utf-8-sig"))
             p_agents = pdata["subagents"]["agents"]
         except Exception:
             continue
-        diffs: list[str] = []
+        diffs = [f"{field}={data.get(field, '<unset>')} (preset: {pdata[field]})"
+                 for field in ("effortLevel", "contextTier")
+                 if field in pdata and data.get(field) != pdata[field]]
         for role, pcfg in p_agents.items():
             acfg = agents.get(role) or {}
             for field in ROUTING_FIELDS:
@@ -246,9 +313,11 @@ def detect_status(settings_path: pathlib.Path, presets: dict[str, pathlib.Path])
             "contextTier": cfg.get("contextTier", "<default>"),
         }
 
+    legacy = _legacy_preset(data) if exact_match is None else None
     return {
         "settings_path": str(settings_path),
-        "active_preset": exact_match or "custom",
+        "active_preset": exact_match or legacy or "custom",
+        "is_legacy_default": legacy is not None,
         "closest_preset": best_base,
         "diffs_from_closest": best_diffs,
         "principal_launch_default": os.environ.get("AGENT_OS_PRINCIPAL_MODEL") or "gemini-4-neon",
@@ -260,6 +329,7 @@ def detect_status(settings_path: pathlib.Path, presets: dict[str, pathlib.Path])
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Inspect or switch Dual-Plane Agent OS model presets.")
     parser.add_argument("--target-home", type=pathlib.Path, default=None, help="Override home directory.")
+    parser.add_argument("--copilot-home", type=pathlib.Path, help="Use this settings directory directly.")
     parser.add_argument("--preset-dir", type=pathlib.Path, default=None, help="Additional preset directory.")
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
 
@@ -268,35 +338,42 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("list", help="List available presets.")
 
     p_apply = sub.add_parser("apply", help="Apply a preset to settings.json.")
-    p_apply.add_argument("preset", help="Preset name (gemini-forward, split-eng) or JSON path.")
-    p_apply.add_argument("--fill-missing", action="store_true", help="Only fill missing fields; preserve explicit choices.")
+    p_apply.add_argument("preset", help="Preset name (balanced, gemini-forward) or JSON path.")
+    mode_grp = p_apply.add_mutually_exclusive_group()
+    mode_grp.add_argument("--fill-missing", action="store_true", help="Only fill missing fields; preserve explicit choices.")
+    mode_grp.add_argument("--adopt-legacy", action="store_true", help="Atomically adopt preset only when existing settings match an untouched legacy default; otherwise fill missing only.")
 
     args = parser.parse_args(argv)
     cmd = args.cmd or "status"
 
     extra_dirs = [args.preset_dir] if args.preset_dir else None
     presets = discover_presets(extra_dirs)
-    settings_path = resolve_copilot_home(args.target_home) / "settings.json"
+    settings_path = resolve_copilot_home(args.target_home, args.copilot_home) / "settings.json"
 
     try:
         if cmd == "list":
             rows = []
             for name in sorted({k for k in presets if k != "default"}):
-                pdata = json.loads(presets[name].read_text(encoding="utf-8"))
+                pdata = json.loads(presets[name].read_text(encoding="utf-8-sig"))
                 pa = pdata["subagents"]["agents"]
                 rows.append({
                     "preset": name,
+                    "default": name == "balanced",
                     "path": str(presets[name]),
                     "builder": f"{pa.get('deep-builder', {}).get('model')} ({pa.get('deep-builder', {}).get('effortLevel')})",
                     "verifier": f"{pa.get('clean-verifier', {}).get('model')} ({pa.get('clean-verifier', {}).get('effortLevel')})",
                     "scout": f"{pa.get('source-scout', {}).get('model')} ({pa.get('source-scout', {}).get('effortLevel')})",
+                    **{role: f"{pa.get(role, {}).get('model')} ({pa.get(role, {}).get('effortLevel')})"
+                       for role in ("general-purpose", "editorial-designer")},
                 })
             if args.json:
                 print(json.dumps(rows, indent=2))
             else:
                 print("Available Dual-Plane Agent OS presets:")
                 for r in rows:
-                    print(f"  - {r['preset']:16s} | #2 Builder: {r['builder']:22s} | #3 Verifier: {r['verifier']:22s} | Scout: {r['scout']}")
+                    label = r["preset"] + (" (default)" if r["default"] else "")
+                    print(f"  - {label} | #2 Builder: {r['builder']} | #3 Verifier: {r['verifier']} | Scout: {r['scout']}"
+                          f" | general-purpose: {r['general-purpose']} | editorial-designer: {r['editorial-designer']}")
             return 0
 
         if cmd == "status":
@@ -312,7 +389,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  #1 chief    : {st['principal_launch_default']} (xhigh, long_context)")
                 for role, cfg in st["roles"].items():
                     print(f"  {role:18s}: {cfg['model']} ({cfg['effortLevel']}, {cfg['contextTier']})")
-                if st["diffs_from_closest"]:
+                if st["active_preset"] == "custom" and st["diffs_from_closest"]:
                     print("Overrides     : " + "; ".join(st["diffs_from_closest"][:6]))
                 if st["env_overrides"]:
                     print("Env overrides : " + ", ".join(f"{k}={v}" for k, v in st["env_overrides"].items()))
@@ -321,10 +398,16 @@ def main(argv: list[str] | None = None) -> int:
 
         if cmd == "apply":
             pname, pdata = load_preset(args.preset, presets)
-            wrote, changes = apply_preset(settings_path, pdata, sync_existing=not args.fill_missing)
+            mode = "adopt-legacy" if args.adopt_legacy else ("fill-missing" if args.fill_missing else "sync")
+            wrote, changes = apply_preset(
+                settings_path,
+                pdata,
+                sync_existing=(mode == "sync"),
+                adopt_legacy=args.adopt_legacy,
+            )
             result = {
                 "preset": pname,
-                "mode": "fill-missing" if args.fill_missing else "sync",
+                "mode": mode,
                 "settings_path": str(settings_path),
                 "changed": wrote,
                 "changes": changes,
@@ -335,10 +418,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  [ok] Updated {settings_path} ({pname}, {result['mode']}):")
                 for c in changes:
                     print(f"       - {c}")
-                if not args.fill_missing:
+                if mode != "fill-missing":
                     print("  Note: Applies to NEW sessions (run `chief` or `eng` in a new terminal; open sessions keep prior routing).")
             else:
-                print(f"  [ok] Already up to date ({pname}, no changes written): {settings_path}")
+                print(f"  [ok] No changes written ({pname}): {settings_path}")
             return 0
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

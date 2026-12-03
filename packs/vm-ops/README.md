@@ -1,6 +1,6 @@
-# Linux / Azure VM Pack (`vm-ops`)
+# Linux VM Pack (`vm-ops`)
 
-Optional portable pack for Linux and Azure VM hosts (no enterprise wrappers or corporate MCPs required).
+Install with `bash install.sh --pack vm-ops` on Linux.
 
 ## Included
 

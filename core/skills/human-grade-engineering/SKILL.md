@@ -73,8 +73,7 @@ a different drafting approach, not another pass over synonyms or another unquali
   editorial, presentation and mechanical review results separate.
 - Deliver the useful result without a work diary, review scores or repeated recap.
 
-Writing references: [Microsoft style and voice](https://learn.microsoft.com/en-us/style-guide/top-10-tips-style-voice)
-for direct, actionable wording; [Google tone](https://developers.google.com/style/tone)
+Writing references: [Google tone](https://developers.google.com/style/tone)
 for natural explanations and varied sentence openings; [Google active voice](https://developers.google.com/tech-writing/one/active-voice)
 for clear actors and actions. Apply these principles with the technical detail
 the reader needs.

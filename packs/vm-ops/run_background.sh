@@ -22,6 +22,11 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ ! -f "$AGENT_OS_HOME/core/bin/spawn_worker.py" ]; then
+  echo "Missing spawn_worker.py. Re-run install.sh --with-optional --pack vm-ops" >&2
+  exit 1
+fi
+
 # 1. Disk/health preflight (fail closed before spawning on a full VM disk)
 bash "$AGENT_OS_HOME/packs/vm-ops/vm_preflight.sh" "$HOME"
 
@@ -56,7 +61,7 @@ fi
 
 if [ "$USE_TMUX" -eq 1 ] && command -v tmux >/dev/null 2>&1; then
   SESSION="agent-os-$(date +%H%M%S)"
-  tmux new-session -d -s "$SESSION" "${CMD[*]}"
+  tmux new-session -d -s "$SESSION" -- "${CMD[@]}"
   echo "Started detached tmux session: $SESSION"
 else
   "${CMD[@]}"

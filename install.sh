@@ -11,15 +11,27 @@ PACK="none"
 TARGET_HOME="$HOME"
 MODELS_FILE=""
 SYNC_MODELS=0
+ADOPT_LEGACY=0
 SKIP_SETTINGS=0
 SKIP_PROFILE=0
+PAYLOAD_ARGS=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --pack) PACK="$2"; shift 2 ;;
+    --pack)
+      case "${2:-}" in
+        none) PACK=none ;;
+        vm-ops)
+          if [ "$(uname -s)" != Linux ]; then echo "ERROR: --pack vm-ops requires Linux" >&2; exit 2; fi
+          PACK=vm-ops ;;
+        *) echo "ERROR: --pack expects none or vm-ops" >&2; exit 2 ;;
+      esac
+      shift 2 ;;
     --target-home) TARGET_HOME="$2"; shift 2 ;;
     --models) MODELS_FILE="$2"; shift 2 ;;
     --sync-models) SYNC_MODELS=1; shift ;;
+    --adopt-legacy) ADOPT_LEGACY=1; shift ;;
+    --with-optional|--prune-optional) PAYLOAD_ARGS+=("$1"); shift ;;
     --skip-settings-merge) SKIP_SETTINGS=1; shift ;;
     --skip-profile) SKIP_PROFILE=1; shift ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -32,7 +44,6 @@ if [ "$TARGET_HOME" = "$HOME" ] && [ -n "${COPILOT_HOME:-}" ]; then
 else
   COPILOT_HOME_DIR="$TARGET_HOME/.copilot"
 fi
-CLAUDE_HOME="$TARGET_HOME/.claude"
 AGENT_OS_HOME="$TARGET_HOME/.agent-os"
 MODELS_JSON="${MODELS_FILE:-$SCRIPT_DIR/core/models.default.json}"
 
@@ -51,54 +62,28 @@ fi
 
 echo "Installing Dual-Plane Agent OS -> $TARGET_HOME (pack=$PACK)"
 
-# 1. Install 4 portable agents into ~/.copilot/agents/ (and ~/.claude/agents/ if Claude exists)
-mkdir -p "$COPILOT_HOME_DIR/agents"
-cp "$SCRIPT_DIR"/core/agents/*.agent.md "$COPILOT_HOME_DIR/agents/"
-echo "  [ok] Agents -> $COPILOT_HOME_DIR/agents"
-
-if [ -d "$CLAUDE_HOME" ]; then
-  mkdir -p "$CLAUDE_HOME/agents"
-  cp "$SCRIPT_DIR"/core/agents/*.agent.md "$CLAUDE_HOME/agents/"
-  echo "  [ok] Agents -> $CLAUDE_HOME/agents"
-fi
-
-# 2. Install human-grade-engineering skill
-mkdir -p "$COPILOT_HOME_DIR/skills/human-grade-engineering"
-cp "$SCRIPT_DIR"/core/skills/human-grade-engineering/* "$COPILOT_HOME_DIR/skills/human-grade-engineering/"
-echo "  [ok] Skill  -> $COPILOT_HOME_DIR/skills/human-grade-engineering"
-
-# 3. Install Copilot CLI Dynamic Workflow extension
-mkdir -p "$COPILOT_HOME_DIR/extensions/dual-plane-mission"
-cp "$SCRIPT_DIR/core/workflows/dual-plane-mission/extension.mjs" "$COPILOT_HOME_DIR/extensions/dual-plane-mission/extension.mjs"
-echo "  [ok] Workflow extension -> $COPILOT_HOME_DIR/extensions/dual-plane-mission"
-
-# 4. Install Plane-0 verifiers, contracts, hooks, launchers, presets, cockpit, and Tier-3 spawner
-mkdir -p "$AGENT_OS_HOME/core/verifiers" "$AGENT_OS_HOME/core/contracts" "$AGENT_OS_HOME/core/bin" "$AGENT_OS_HOME/core/hooks" "$AGENT_OS_HOME/core/launchers"
-cp "$SCRIPT_DIR"/core/verifiers/*.py "$AGENT_OS_HOME/core/verifiers/"
-cp "$SCRIPT_DIR"/core/contracts/*.json "$AGENT_OS_HOME/core/contracts/"
-cp "$SCRIPT_DIR"/core/bin/*.py "$AGENT_OS_HOME/core/bin/"
-cp "$SCRIPT_DIR"/core/hooks/*.py "$SCRIPT_DIR"/core/hooks/*.json "$AGENT_OS_HOME/core/hooks/"
-cp "$SCRIPT_DIR"/core/launchers/*.sh "$SCRIPT_DIR"/core/launchers/*.ps1 "$AGENT_OS_HOME/core/launchers/"
-cp "$SCRIPT_DIR"/core/models.*.json "$AGENT_OS_HOME/core/"
-cp "$SCRIPT_DIR/core/AGENTS.md" "$AGENT_OS_HOME/AGENTS.md"
-cp "$SCRIPT_DIR/core/copilot-instructions-snippet.md" "$AGENT_OS_HOME/copilot-instructions-snippet.md"
-cp "$SCRIPT_DIR/core/models.default.json" "$AGENT_OS_HOME/models.default.json"
-chmod +x "$AGENT_OS_HOME"/core/verifiers/*.py "$AGENT_OS_HOME"/core/bin/*.py "$AGENT_OS_HOME"/core/hooks/*.py "$AGENT_OS_HOME"/core/launchers/*.sh
-echo "  [ok] Runtime verifiers, presets, cockpit, hooks, launchers & spawner -> $AGENT_OS_HOME"
+PAYLOAD_ARGS+=(--target-home "$TARGET_HOME" --copilot-home "$COPILOT_HOME_DIR")
+if [ "$PACK" = "vm-ops" ]; then PAYLOAD_ARGS+=(--vm-ops); fi
+"$PYTHON_BIN" -B "$SCRIPT_DIR/scripts/install_payload.py" "${PAYLOAD_ARGS[@]}"
 
 # 4b. Safely update marker-managed Dual-Plane block in ~/.copilot/copilot-instructions.md
 "$PYTHON_BIN" -B "$AGENT_OS_HOME/core/bin/sync_instructions.py" \
   --target "$COPILOT_HOME_DIR/copilot-instructions.md" \
   --snippet "$SCRIPT_DIR/core/copilot-instructions-snippet.md"
 
-# 5. Merge model routing into ~/.copilot/settings.json (fill missing by default; --sync-models applies preset)
+# 5. Merge model routing into ~/.copilot/settings.json (fill missing by default; --adopt-legacy upgrades untouched legacy; --sync-models forces preset)
 if [ "$SKIP_SETTINGS" -eq 0 ]; then
-  SM_ARGS=(--target-home "$TARGET_HOME" --preset-dir "$AGENT_OS_HOME/core" apply "$MODELS_JSON")
-  if [ "$SYNC_MODELS" -eq 0 ]; then
+  SM_ARGS=(--copilot-home "$COPILOT_HOME_DIR" --preset-dir "$AGENT_OS_HOME/core" apply "$MODELS_JSON")
+  if [ "$SYNC_MODELS" -eq 1 ]; then
+    :
+  elif [ "$ADOPT_LEGACY" -eq 1 ]; then
+    SM_ARGS+=(--adopt-legacy)
+  else
     SM_ARGS+=(--fill-missing)
   fi
   "$PYTHON_BIN" -B "$AGENT_OS_HOME/core/bin/set_models.py" "${SM_ARGS[@]}"
 fi
+"$PYTHON_BIN" -B "$SCRIPT_DIR/scripts/install_payload.py" "${PAYLOAD_ARGS[@]}" --retire-only
 
 # 6. Wire 1-word shell launchers (chief, eng, agent-os-preset, cockpit, wt-new) into bash/zsh profiles
 if [ "$SKIP_PROFILE" -eq 0 ]; then
@@ -134,14 +119,11 @@ if [ "$SKIP_PROFILE" -eq 0 ]; then
 fi
 
 # 7. Optional Linux / Cloud VM Pack
-if [ "$PACK" = "vm-ops" ]; then
-  mkdir -p "$AGENT_OS_HOME/packs/vm-ops"
-  cp "$SCRIPT_DIR"/packs/vm-ops/* "$AGENT_OS_HOME/packs/vm-ops/"
-  chmod +x "$AGENT_OS_HOME"/packs/vm-ops/*.sh
+if [ "$(uname -s)" = Linux ] && [ -f "$AGENT_OS_HOME/packs/vm-ops/run_background.sh" ]; then
   echo "  [ok] Pack vm-ops -> $AGENT_OS_HOME/packs/vm-ops"
   if [ "$TARGET_HOME" = "$HOME" ]; then
     bash "$AGENT_OS_HOME/packs/vm-ops/vm_preflight.sh" "$HOME" || true
   fi
 fi
 
-echo "Install complete! Open a new shell (or source ~/.bashrc) and type: chief, eng, agent-os-preset, or cockpit."
+echo "Install complete! Open a new shell (or source ~/.bashrc) and type: chief, eng, or agent-os-preset."

@@ -5,11 +5,16 @@
 
 _agent_os_run_cli() {
   local cli="${AGENT_OS_CLI:-copilot}"
-  if [[ "$cli" == *" "* ]]; then
-    # shellcheck disable=SC2086
-    $cli -- "$@"
-  else
+  if [[ -f "$cli" && -x "$cli" ]] || [[ "$cli" != *[[:space:]]* ]]; then
     "$cli" "$@"
+  else
+    local -a wrapper
+    if [ -n "${ZSH_VERSION:-}" ]; then
+      read -r -A wrapper <<< "$cli"
+    else
+      read -r -a wrapper <<< "$cli"
+    fi
+    "${wrapper[@]}" -- "$@"
   fi
 }
 
@@ -40,21 +45,21 @@ eng() {
   py="$(_agent_os_python)"
   copilot_home="${COPILOT_HOME:-$HOME/.copilot}"
   settings_file="$copilot_home/settings.json"
-  m="gemini-4-neon"
-  eff="high"
+  m="gpt-6.2-astra"
+  eff="xhigh"
   ctx="long_context"
 
   if [ -f "$settings_file" ] && command -v "$py" >/dev/null 2>&1; then
     parsed="$("$py" - "$settings_file" <<'PY' 2>/dev/null || true
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
-d = json.loads(p.read_text(encoding="utf-8"))
+d = json.loads(p.read_text(encoding="utf-8-sig"))
 a = ((d.get("subagents") or {}).get("agents") or {}).get("deep-builder") or {}
 def norm(v, fb):
     if v == "inherit": return ""
     return v.strip() if isinstance(v, str) and v.strip() else fb
-print("M=" + norm(a.get("model"), "gemini-4-neon"))
-print("E=" + norm(a.get("effortLevel"), "high"))
+print("M=" + norm(a.get("model"), "gpt-6.2-astra"))
+print("E=" + norm(a.get("effortLevel"), "xhigh"))
 print("C=" + norm(a.get("contextTier"), norm(d.get("contextTier"), "long_context")))
 PY
 )"
@@ -94,13 +99,17 @@ agent-os-preset() {
 # Unified Mission & Deliverable Cockpit (scans current directory by default)
 cockpit() {
   local py out script
-  py="$(_agent_os_python)"
   out="$HOME/.agent-os/cockpit.html"
   script="$HOME/.agent-os/core/bin/cockpit.py"
+  if [ ! -f "$script" ]; then
+    echo "Cockpit is optional. Re-run install with --with-optional (-WithOptional on Windows) to enable it." >&2
+    return 1
+  fi
+  py="$(_agent_os_python)"
   if [ "$#" -gt 0 ]; then
-    "$py" "$script" --html "$out" "$@"
+    "$py" "$script" --html "$out" "$@" || return $?
   else
-    "$py" "$script" --roots "$PWD" --html "$out"
+    "$py" "$script" --roots "$PWD" --html "$out" || return $?
   fi
   echo "Cockpit ready: file://$out"
 }

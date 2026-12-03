@@ -9,6 +9,7 @@ on exit. Works identically on Linux, macOS, Windows, and cloud VMs.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import pathlib
@@ -18,7 +19,10 @@ import sys
 import uuid
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
-VERIFIER_DIR = SCRIPT_DIR.parent / "verifiers"
+CORE_DIR = SCRIPT_DIR.parent
+if CORE_DIR.name == "optional":  # Repository layout; installed workers live under core/bin.
+    CORE_DIR = CORE_DIR.parent / "core"
+VERIFIER_DIR = CORE_DIR / "verifiers"
 sys.path.insert(0, str(VERIFIER_DIR))
 import check_artifact  # noqa: E402
 
@@ -76,7 +80,7 @@ def resolve_copilot_builder_defaults(
     s_ctx: str | None = None
     if settings_path.exists():
         try:
-            sdata = json.loads(settings_path.read_text(encoding="utf-8"))
+            sdata = json.loads(settings_path.read_text(encoding="utf-8-sig"))
             s_agents = (sdata.get("subagents") or {}).get("agents") or {}
             s_ctx = _clean_setting(sdata.get("contextTier"))
         except Exception:
@@ -91,13 +95,12 @@ def resolve_copilot_builder_defaults(
         )
 
     for preset_cand in (
-        SCRIPT_DIR.parent / "models.default.json",
+        CORE_DIR / "models.default.json",
         pathlib.Path.home() / ".agent-os" / "core" / "models.default.json",
-        pathlib.Path.home() / ".agent-os" / "models.default.json",
     ):
         if preset_cand.exists():
             try:
-                pdata = json.loads(preset_cand.read_text(encoding="utf-8"))
+                pdata = json.loads(preset_cand.read_text(encoding="utf-8-sig"))
                 pcfg = ((pdata.get("subagents") or {}).get("agents") or {}).get(role) or {}
                 return (
                     _clean_setting(pcfg.get("model")),
@@ -157,6 +160,15 @@ def compose_worker_prompt(brief_path: pathlib.Path, receipt_path: pathlib.Path) 
         f"Write a valid receipt JSON matching the Dual-Plane Artifact Contract to {receipt_path} "
         f"(fields: mission_id, round, status, deliverables, commits_or_prs, checks_executed, verified_facts, open_unknowns, state_fingerprint)."
     )
+
+
+def receipt_fingerprint(path: pathlib.Path) -> tuple[int, int, bytes] | None:
+    try:
+        with path.open("rb") as stream:
+            stat = os.fstat(stream.fileno())
+            return stat.st_mtime_ns, stat.st_size, hashlib.sha256(stream.read()).digest()
+    except FileNotFoundError:
+        return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -223,6 +235,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: work_dir does not exist: {work_dir}", file=sys.stderr)
         return 1
 
+    previous_receipt_backup: str | None = None
+    if receipt_path.exists():
+        backup = receipt_path.with_name(f"{receipt_path.stem}.prev.{session_id[:8]}{receipt_path.suffix}")
+        os.replace(receipt_path, backup)
+        previous_receipt_backup = str(backup)
     proc = subprocess.run(
         cmd,
         cwd=str(work_dir),
@@ -230,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
         timeout=args.timeout,
         check=False,
     )
-    rec_errors = check_artifact.validate_artifact("receipt", receipt_path)
+    rec_errors = check_artifact.validate_artifact("receipt", receipt_path, expected_mission_id=brief["mission_id"])
     summary = {
         "session_id": session_id,
         "worker_exit_code": proc.returncode,
@@ -238,6 +255,8 @@ def main(argv: list[str] | None = None) -> int:
         "receipt_errors": rec_errors,
         "receipt_path": str(receipt_path),
     }
+    if previous_receipt_backup is not None:
+        summary["previous_receipt_backup"] = previous_receipt_backup
     print(json.dumps(summary, indent=2))
     return 0 if (proc.returncode == 0 and len(rec_errors) == 0) else 1
 

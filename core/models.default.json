@@ -1,6 +1,5 @@
 {
-  "_comment": "Default Gemini-forward preset (Gemini 4 Neon for #1 Principal, Builders & Scouts; GPT-6.2 Astra 1M reserved strictly for zero-history cross-family Verifiers & Critics). Switch anytime with `agent-os-preset split-eng` or `/subagents`.",
-  "preset": "gemini-forward",
+  "preset": "balanced",
   "effortLevel": "xhigh",
   "contextTier": "long_context",
   "footer": {
@@ -11,15 +10,15 @@
     "maxConcurrency": 4,
     "contextManagementTools": true,
     "agents": {
-      "explore":            { "model": "gemini-4-neon", "effortLevel": "medium", "contextTier": "long_context" },
-      "task":               { "model": "gemini-4-neon", "effortLevel": "high",   "contextTier": "long_context" },
+      "explore":            { "model": "gpt-6.2-sol",   "effortLevel": "medium", "contextTier": "long_context" },
+      "task":               { "model": "gpt-6.2-astra", "effortLevel": "high",   "contextTier": "long_context" },
       "general-purpose":    { "model": "gemini-4-neon", "effortLevel": "high",   "contextTier": "long_context" },
       "code-review":        { "model": "gpt-6.2-astra", "effortLevel": "xhigh",  "contextTier": "long_context" },
       "rubber-duck":        { "model": "gpt-6.2-astra", "effortLevel": "xhigh",  "contextTier": "long_context", "autoInvoke": true },
-      "source-scout":       { "model": "gemini-4-neon", "effortLevel": "high",   "contextTier": "long_context" },
-      "deep-builder":       { "model": "gemini-4-neon", "effortLevel": "high",   "contextTier": "long_context" },
+      "source-scout":       { "model": "gpt-6.2-sol",   "effortLevel": "high",   "contextTier": "long_context" },
+      "deep-builder":       { "model": "gpt-6.2-astra", "effortLevel": "xhigh",  "contextTier": "long_context" },
       "clean-verifier":     { "model": "gpt-6.2-astra", "effortLevel": "xhigh",  "contextTier": "long_context" },
-      "editorial-designer": { "model": "gemini-4-neon", "effortLevel": "xhigh",  "contextTier": "long_context" }
+      "editorial-designer": { "model": "gemini-4-neon", "effortLevel": "high",   "contextTier": "long_context" }
     }
   }
 }

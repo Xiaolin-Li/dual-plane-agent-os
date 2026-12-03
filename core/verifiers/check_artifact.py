@@ -34,7 +34,7 @@ def _is_strict_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def validate_artifact(kind: str, path: pathlib.Path) -> list[str]:
+def validate_artifact(kind: str, path: pathlib.Path, *, expected_mission_id: str | None = None) -> list[str]:
     errors: list[str] = []
     if kind not in REQUIRED:
         return [f"Unknown artifact kind '{kind}'. Expected: {', '.join(REQUIRED)}"]
@@ -53,6 +53,8 @@ def validate_artifact(kind: str, path: pathlib.Path) -> list[str]:
 
     if "mission_id" in data and data["mission_id"] is not None and not _is_nonempty_str(data["mission_id"]):
         errors.append("'mission_id' must be a non-empty string")
+    if expected_mission_id is not None and data.get("mission_id") != expected_mission_id:
+        errors.append(f"'mission_id' does not match the brief (expected {expected_mission_id!r}).")
 
     enum_key = (kind, "status")
     if enum_key in ENUMS and data.get("status") not in ENUMS[enum_key]:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Plane-0 deterministic HTML deliverable verifier (stdlib only).
 
-Checks internal anchors, interactive tab targets, local file links/images,
+Checks same-page anchors, interactive tab targets, local file links/images,
 empty/placeholder links, light-theme compliance, and defensive contrast repetition.
 Exit 0 on pass, exit 1 on any hard error.
 """
@@ -9,12 +9,18 @@ Exit 0 on pass, exit 1 on any hard error.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+from contextlib import contextmanager, ExitStack
+import hashlib
 import json
+import os
 import pathlib
 import re
+import shutil
 import sys
 from html.parser import HTMLParser
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urljoin, urlparse
+from urllib.request import url2pathname
 
 DARK_BG_RE = re.compile(
     r"(?:--bg|background(?:-color)?)\s*:\s*#([0-9a-fA-F]{3,6})\b"
@@ -42,6 +48,7 @@ class _HTMLInspector(HTMLParser):
         self.assets: list[str] = []
         self.tab_targets: list[str] = []
         self.title: str = ""
+        self.base_href: str | None = None
         self._in_title = False
         self._in_skip = 0
         self.visible_text: list[str] = []
@@ -54,6 +61,8 @@ class _HTMLInspector(HTMLParser):
             self.ids.add(d["id"])
         if d.get("data-tab"):
             self.tab_targets.append(d["data-tab"])
+        if tag == "base" and "href" in d and self.base_href is None:
+            self.base_href = d["href"].strip()
         if tag == "a" and "href" in d:
             href = d["href"].strip()
             if href.startswith("#"):
@@ -111,32 +120,38 @@ def verify_html(
     if not inspector.title.strip():
         errors.append("Missing <title> content.")
 
-    for href in inspector.anchors:
-        if href == "#":
-            errors.append("Dead placeholder anchor href='#' found.")
-        elif href[1:] not in inspector.ids:
-            errors.append(f"Broken internal anchor: {href}")
-
     for target in inspector.tab_targets:
         if target not in inspector.ids:
             errors.append(f"Broken data-tab target: {target}")
 
-    base_dir = file_path.parent
-    for ref in inspector.links + inspector.assets:
+    page_url = file_path.resolve().as_uri()
+    base_url = urljoin(page_url, inspector.base_href or "")
+    md_refs: list[str] = []
+    md_targets: set[pathlib.Path] = set()
+    for ref, is_anchor in ([(r, True) for r in inspector.anchors + inspector.links]
+                           + [(r, False) for r in inspector.assets]):
         if not ref:
             errors.append("Empty href/src attribute found.")
             continue
-        parsed = urlparse(ref)
-        if parsed.scheme in ("http", "https", "mailto", "tel", "data", "javascript"):
+        parsed = urlparse(urljoin(base_url, ref))
+        if ref.startswith("//") or parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
             continue
-        if parsed.scheme == "file":
-            local_path = pathlib.Path(unquote(parsed.path.lstrip("/")))
-            if not local_path.exists():
-                errors.append(f"Broken file:// link: {ref}")
-            continue
-        rel = unquote(parsed.path)
-        if rel and not (base_dir / rel).exists():
+        local_path = pathlib.Path(url2pathname(parsed.path))
+        if is_anchor and unquote(urlparse(ref).path).lower().endswith(".md"):
+            md_refs.append(ref)
+            md_targets.add(local_path)
+        if not local_path.exists():
             errors.append(f"Missing local asset/link: {ref}")
+        elif is_anchor and ref.startswith("#") and local_path == file_path.resolve():
+            if ref == "#":
+                errors.append("Dead placeholder anchor href='#' found.")
+            elif unquote(parsed.fragment) not in inspector.ids:
+                errors.append(f"Broken same-page anchor: {ref}")
+    if md_refs:
+        samples = ", ".join(list(dict.fromkeys(md_refs))[:3])
+        warnings.append(f"Local raw Markdown links detected ({len(md_refs)} link(s), "
+                        f"{len(md_targets)} unique targets; e.g. {samples}): "
+                        "convert to HTML routes or remove before publishing.")
 
     if not allow_dark:
         style_blob = "\n".join(inspector.styles)
@@ -171,141 +186,192 @@ def verify_html(
 
 def _find_chromium_executable() -> str | None:
     """Locate a system Chromium/Edge/Chrome binary so Playwright needs no browser download."""
-    candidates = [
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-        "/usr/bin/google-chrome",
-        "/usr/bin/microsoft-edge",
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    ]
-    for c in candidates:
-        if pathlib.Path(c).exists():
-            return c
+    for name in ("chromium", "chromium-browser", "google-chrome", "chrome", "msedge"):
+        if exe := shutil.which(name):
+            return exe
+    if os.name == "nt":
+        for key in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+            if root := os.environ.get(key):
+                for pattern in ("*/Edge/Application/msedge.exe", "*/Chrome/Application/chrome.exe"):
+                    if exe := next(pathlib.Path(root).glob(pattern), None):
+                        return str(exe)
+    if sys.platform == "darwin":
+        for pattern in ("*Chrome.app/Contents/MacOS/*Chrome", "*Edge.app/Contents/MacOS/*Edge"):
+            if exe := next(pathlib.Path("/Applications").glob(pattern), None):
+                return str(exe)
+    if sys.platform.startswith("linux"):
+        if exe := next(pathlib.Path("/opt").glob("*/msedge/msedge"), None):
+            return str(exe)
     return None
+
+
+@contextmanager
+def _browser_session():
+    """Only import, driver startup and browser launch failures are skippable."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        yield None, f"Playwright unavailable: {exc}"
+        return
+    try:
+        p = sync_playwright().start()
+    except Exception as exc:
+        yield None, f"Playwright driver unavailable: {exc}"
+        return
+    try:
+        executable = _find_chromium_executable()
+        try:
+            browser = p.chromium.launch(headless=True, executable_path=executable)
+        except Exception as exc:
+            yield None, f"Headless browser launch unavailable: {exc}"
+            return
+        try:
+            yield browser, executable or "playwright-bundled"
+        finally:
+            browser.close()
+    finally:
+        p.stop()
+
+
+def _skipped(reason):
+    return {"rendered": False, "skipped_reason": reason, "errors": [],
+            "warnings": [reason], "screenshots": []}
+
+
+_LAYOUT = """() => {
+    const doc = document.documentElement;
+    return {
+        scrollWidth: doc.scrollWidth,
+        innerWidth: window.innerWidth,
+        overflowX: doc.scrollWidth - window.innerWidth,
+        bodyHeight: Math.max(document.body.scrollHeight, document.documentElement.scrollHeight),
+        bodyBg: getComputedStyle(document.body).backgroundColor,
+        brokenImgs: Array.from(document.images)
+            .filter(img => !img.complete || img.naturalWidth === 0)
+            .map(img => img.getAttribute('src') || '<img>'),
+        emptySvgs: Array.from(document.querySelectorAll('svg'))
+            .filter(s => {const r = s.getBoundingClientRect(); return !r.width || !r.height;}).length,
+        tabCount: document.querySelectorAll('[data-tab]').length
+    };
+}"""
+
+
+def _capture(page, path, *, full_page, timeout):
+    try:
+        destination = {"path": str(path)} if path else {}
+        page.screenshot(**destination, full_page=full_page, timeout=timeout)
+    except Exception:
+        if path:
+            path.unlink(missing_ok=True)
+        raise
 
 
 def render_verify_html(
     file_path: pathlib.Path,
     *,
     screenshot_dir: pathlib.Path | None = None,
+    max_height: int = 15000,
+    browser=None,
+    capture_stem: str | None = None,
     viewports: tuple[tuple[str, int, int], ...] = (("desktop", 1440, 900), ("mobile", 390, 844)),
 ) -> dict[str, object]:
-    """Runtime Layer-3 check via Playwright + headless Edge/Chrome (optional, degrades cleanly)."""
-    try:
-        from playwright.sync_api import sync_playwright  # type: ignore
-    except ImportError:
-        return {
-            "rendered": False,
-            "skipped_reason": "playwright not installed (static checks still enforced)",
-            "errors": [],
-            "warnings": [],
-            "screenshots": [],
-        }
-
-    exe = _find_chromium_executable()
+    """Use a fresh page and isolated context per viewport; callers may share a browser."""
+    if browser is None:
+        with _browser_session() as (owned, info):
+            if owned is None:
+                return _skipped(info)
+            result = render_verify_html(file_path, screenshot_dir=screenshot_dir, browser=owned,
+                                        capture_stem=capture_stem, max_height=max_height, viewports=viewports)
+            result["executable"] = info
+            return result
     errors: list[str] = []
     warnings: list[str] = []
     screenshots: list[str] = []
     metrics: dict[str, object] = {}
 
     url = file_path.resolve().as_uri()
-    if screenshot_dir is not None:
-        screenshot_dir.mkdir(parents=True, exist_ok=True)
+    stem = capture_stem or file_path.stem
+    for label, width, height in viewports:
+        page = None
+        console_errors, page_errors = [], []
+        try:
+            page = browser.new_page(viewport={"width": width, "height": height})
+            page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page.goto(url, wait_until="load", timeout=15000)
+            tabs = page.locator("[data-tab]")
+            count = tabs.count()
+            for idx in range(count):
+                tabs.nth(idx).click(timeout=5000)
+            if count:
+                tabs.nth(0).click(timeout=5000)
 
-    try:
-        with sync_playwright() as p:
-            launch_kwargs: dict[str, object] = {"headless": True}
-            if exe:
-                launch_kwargs["executable_path"] = exe
-            browser = p.chromium.launch(**launch_kwargs)
+            layout = page.evaluate(_LAYOUT)
+            metrics[label] = layout
+            if layout["brokenImgs"]:
+                errors.append(f"[{label}] Broken rendered images: {layout['brokenImgs']}")
+            if layout["emptySvgs"]:
+                errors.append(f"[{label}] {layout['emptySvgs']} SVG element(s) rendered with zero size.")
+            if layout["overflowX"] > 12:
+                warnings.append(f"[{label}] Horizontal overflow detected ({layout['overflowX']}px wider than {width}px viewport).")
+            body_height = layout["bodyHeight"]
+            if label == "desktop" and max_height > 0 and body_height > max_height:
+                warnings.append(f"[desktop] Excessively tall page ({body_height}px > {max_height}px): "
+                                "consider tabs or collapsible sections.")
+
+            shot = None
+            if screenshot_dir is not None:
+                screenshot_dir.mkdir(parents=True, exist_ok=True)
+                suffix = "desktop-viewport" if label == "desktop" else label
+                shot = screenshot_dir / f"{stem}-{suffix}.png"
             try:
-                for label, width, height in viewports:
-                    console_errors: list[str] = []
-                    page_errors: list[str] = []
-                    page = browser.new_page(viewport={"width": width, "height": height})
-                    page.on(
-                        "console",
-                        lambda msg, bucket=console_errors: bucket.append(msg.text)
-                        if msg.type == "error"
-                        else None,
-                    )
-                    page.on("pageerror", lambda err, bucket=page_errors: bucket.append(str(err)))
-                    page.goto(url, wait_until="load", timeout=15000)
-
-                    # Exercise every interactive tab button so JS tab handlers are runtime-tested
-                    tab_count = page.locator("[data-tab]").count()
-                    for idx in range(tab_count):
-                        page.locator("[data-tab]").nth(idx).click()
-                    if tab_count > 0:
-                        page.locator("[data-tab]").nth(0).click()
-
-                    layout = page.evaluate(
-                        """() => {
-                            const doc = document.documentElement;
-                            const body = document.body;
-                            const bg = getComputedStyle(body).backgroundColor;
-                            const overflowX = doc.scrollWidth - window.innerWidth;
-                            const brokenImgs = Array.from(document.images)
-                                .filter(img => !img.complete || img.naturalWidth === 0)
-                                .map(img => img.getAttribute('src') || '<img>');
-                            const emptySvgs = Array.from(document.querySelectorAll('svg'))
-                                .filter(s => { const r = s.getBoundingClientRect(); return r.width === 0 || r.height === 0; })
-                                .length;
-                            return {
-                                scrollWidth: doc.scrollWidth,
-                                innerWidth: window.innerWidth,
-                                overflowX,
-                                bodyHeight: body.scrollHeight,
-                                bodyBg: bg,
-                                brokenImgs,
-                                emptySvgs,
-                                tabCount: document.querySelectorAll('[data-tab]').length
-                            };
-                        }"""
-                    )
-                    metrics[label] = layout
-
-                    if console_errors:
-                        errors.append(f"[{label}] Browser console errors: {console_errors[:3]}")
-                    if page_errors:
-                        errors.append(f"[{label}] Uncaught JS page errors: {page_errors[:3]}")
-                    if layout["brokenImgs"]:
-                        errors.append(f"[{label}] Broken rendered images: {layout['brokenImgs']}")
-                    if layout["emptySvgs"] > 0:
-                        errors.append(f"[{label}] {layout['emptySvgs']} SVG element(s) rendered with zero size.")
-                    if layout["overflowX"] > 12:
-                        warnings.append(
-                            f"[{label}] Horizontal overflow detected ({layout['overflowX']}px wider than {width}px viewport)."
-                        )
-
-                    if screenshot_dir is not None:
-                        shot = screenshot_dir / f"{file_path.stem}-{label}.png"
-                        page.screenshot(path=str(shot), full_page=(label == "desktop"))
-                        screenshots.append(str(shot))
-                    page.close()
-            finally:
-                browser.close()
-    except Exception as exc:
-        return {
-            "rendered": False,
-            "skipped_reason": f"Headless browser launch unavailable: {exc}",
-            "errors": [],
-            "warnings": [f"Runtime render skipped: {exc}"],
-            "screenshots": [],
-        }
+                _capture(page, shot, full_page=False, timeout=10000)
+                if shot:
+                    screenshots.append(str(shot))
+            except Exception as exc:
+                errors.append(f"[{label}] Viewport paint failed: {exc}")
+            if screenshot_dir is not None and label == "desktop":
+                full = screenshot_dir / f"{stem}-desktop.png"
+                try:
+                    _capture(page, full, full_page=True, timeout=15000)
+                    screenshots.append(str(full))
+                except Exception as exc:
+                    detail = (str(exc).splitlines() or [type(exc).__name__])[0]
+                    warnings.append(f"[desktop] Full-page screenshot failed/timed out (height={body_height}px): {detail}")
+        except Exception as exc:
+            errors.append(f"[{label}] Render check failed: {exc}")
+        finally:
+            if page is not None:
+                try:
+                    page.close()  # new_page owns its browser context
+                except Exception as exc:
+                    errors.append(f"[{label}] Closing page failed: {exc}")
+            if console_errors:
+                errors.append(f"[{label}] Browser console errors: {console_errors[:3]}")
+            if page_errors:
+                errors.append(f"[{label}] Uncaught JS page errors: {page_errors[:3]}")
 
     return {
         "rendered": True,
-        "executable": exe or "playwright-bundled",
         "metrics": metrics,
         "screenshots": screenshots,
         "errors": errors,
         "warnings": warnings,
     }
+
+
+def _capture_stems(files):
+    counts = Counter(f.stem.casefold() for f in files)
+    reserved = set(counts)
+    for path in files:
+        stem = path.stem
+        if counts[stem.casefold()] > 1:
+            prefix = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:8]
+            stem = f"{prefix}-{path.stem}"
+            while stem.casefold() in reserved:
+                stem = "_" + stem
+            reserved.add(stem.casefold())
+        yield stem
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -315,21 +381,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--render", action="store_true", help="Also run headless Playwright/Edge DOM, JS, overflow & screenshot checks.")
     parser.add_argument("--screenshot-dir", type=pathlib.Path, default=None, help="Directory to save desktop/mobile PNG screenshots when --render is set.")
     parser.add_argument("--require-render", action="store_true", help="Fail if runtime browser rendering is unavailable.")
+    parser.add_argument("--max-height", type=int, default=15000, help="Warn above this desktop height (px); 0 disables.")
+    parser.add_argument("--strict-warnings", action="store_true", help="Fail on warnings as well as errors.")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
     results = []
-    for f in args.files:
-        res = verify_html(f, allow_dark=args.allow_dark)
-        if args.render and res["passed"]:
-            rt = render_verify_html(f, screenshot_dir=args.screenshot_dir)
-            res["runtime"] = rt
-            res["errors"] = list(res["errors"]) + list(rt["errors"])
-            res["warnings"] = list(res["warnings"]) + list(rt["warnings"])
-            if args.require_render and not rt.get("rendered"):
-                res["errors"].append(rt.get("skipped_reason", "Runtime render unavailable."))
-            res["passed"] = len(res["errors"]) == 0
-        results.append(res)
+    if args.max_height < 0:
+        parser.error("--max-height must be non-negative")
+    render = args.render or args.require_render
+    with ExitStack() as stack:
+        if render:
+            browser, info = stack.enter_context(_browser_session())
+        for f, stem in zip(args.files, _capture_stems(args.files)):
+            res = verify_html(f, allow_dark=args.allow_dark)
+            if render and f.is_file():
+                rt = (_skipped(info) if browser is None else render_verify_html(
+                    f, screenshot_dir=args.screenshot_dir, browser=browser,
+                    capture_stem=stem, max_height=args.max_height))
+                if browser is not None:
+                    rt["executable"] = info
+                res["runtime"] = rt
+                res["errors"].extend(rt["errors"])
+                res["warnings"].extend(rt["warnings"])
+                if args.require_render and not rt["rendered"]:
+                    res["errors"].append(rt["skipped_reason"])
+            res["passed"] = not res["errors"] and not (args.strict_warnings and res["warnings"])
+            results.append(res)
 
     all_passed = all(r["passed"] for r in results)
 

@@ -28,7 +28,7 @@
     --radius: 12px;
     --radius-sm: 8px;
     --shadow: 0 1px 3px rgba(0,0,0,0.05);
-    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", sans-serif;
     --font-mono: "Cascadia Code", "Fira Code", Consolas, ui-monospace, monospace;
   }
   * { box-sizing: border-box; }
@@ -135,7 +135,7 @@
 <body>
 <div class="wrap">
   <div class="topbar">
-    <div class="brand">Dual-Plane Agent OS · v2.2</div>
+    <div class="brand">Dual-Plane Agent OS · v2.3.0</div>
     <nav class="topnav" aria-label="Handbook navigation">
       <a href="#why">Why It Works</a>
       <a href="#architecture">Architecture</a>
@@ -169,7 +169,7 @@
       </div>
       <div class="pitch-item">
         <strong>3. Core + Pluggable Packs</strong>
-        <span>The domain-neutral Core installs identically across laptops and headless cloud VMs; optional packs like <code>vm-ops</code> add host-specific preflight and background runners cleanly.</span>
+        <span>Fresh installs deploy Core only: four agents, a writing skill, Plane-0 tools and contracts, launchers, presets, and instructions. The workflow, cockpit, spawner and hooks are opt-in.</span>
       </div>
     </div>
   </header>
@@ -206,14 +206,14 @@
         <text x="38" y="255" font-size="11.8" fill="#065F46">• verify_html.py — static + Playwright DOM/JS/overflow/shots</text>
         <text x="38" y="274" font-size="11.8" fill="#065F46">• verify_pr_scope.py — diff spread, secret scan, test receipt</text>
         <text x="38" y="293" font-size="11.8" fill="#065F46">• watch_delta.py — zero-token wake ONLY on state change</text>
-        <text x="38" y="312" font-size="11.8" fill="#065F46">• check_artifact.py &amp; continuation_gate.py — anti-spin</text>
+        <text x="38" y="312" font-size="11.8" fill="#065F46">• check_artifact.py — 3-file contract &amp; anti-spin delta</text>
 
         <rect x="468" y="212" width="392" height="110" rx="10" fill="#FFF7ED" stroke="#9A3412" stroke-width="1.8"/>
-        <text x="486" y="234" font-size="12.5" font-weight="700" fill="#9A3412">PLANE 3 · ESCALATION &amp; COCKPIT</text>
-        <text x="486" y="255" font-size="11.8" fill="#7C2D12">• Tier 1 (80%): Native subagents via task + /subagents</text>
-        <text x="486" y="274" font-size="11.8" fill="#7C2D12">• Tier 2 (15%): Dynamic Workflow (dual-plane-mission)</text>
-        <text x="486" y="293" font-size="11.8" fill="#7C2D12">• Tier 3 (5%): spawn_worker.py (worktree / cloud VM)</text>
-        <text x="486" y="312" font-size="11.8" fill="#7C2D12">• cockpit.py: unified local Mission &amp; Deliverable board</text>
+        <text x="486" y="234" font-size="12.5" font-weight="700" fill="#9A3412">PLANE 3 · OPTIONAL EXTENSIONS (--with-optional)</text>
+        <text x="486" y="255" font-size="11.8" fill="#7C2D12">• Core default: native subagents</text>
+        <text x="486" y="274" font-size="11.8" fill="#7C2D12">• Optional workflow: dual-plane-mission</text>
+        <text x="486" y="293" font-size="11.8" fill="#7C2D12">• Optional spawner: spawn_worker.py (also via --pack vm-ops)</text>
+        <text x="486" y="312" font-size="11.8" fill="#7C2D12">• Optional cockpit.py board &amp; continuation_gate.py stop hook</text>
       </svg>
     </div>
 
@@ -238,7 +238,8 @@
   </section>
 
   <section id="install">
-    <h2>2. 60-Second Install (Linux · Cloud VM · Windows · macOS)</h2>
+    <h2>2. Install or Update in One Prompt (For AI Agents)</h2>
+    <p>Clone the repository for a fresh install. For an update, stop on a dirty checkout or a failed <code>git pull --ff-only</code>. Before running the installer, classify the untouched settings with the updated checkout's <code>python core/bin/set_models.py status</code>. Stop if status fails.</p>
     <div data-tabs>
       <div class="tab-bar" role="tablist">
         <button class="tab-btn" role="tab" aria-selected="true" data-tab="i-linux">Linux / Cloud VM / macOS</button>
@@ -249,23 +250,26 @@
       <div class="tab-panel active" id="i-linux">
         <p>Tell any AI agent <code>install https://github.com/Xiaolin-Li/dual-plane-agent-os</code>, or run directly on Linux / Cloud VM / macOS:</p>
 <pre><code>git clone https://github.com/Xiaolin-Li/dual-plane-agent-os.git ~/dual-plane-agent-os
-cd ~/dual-plane-agent-os &amp;&amp; python3 install.py</code></pre>
-        <p>Installs the 4 agents, writing skill (with 3-tier Register Matrix), bounded 2-pass Dynamic Workflow, Plane-0 verifiers, Mission Cockpit, default routing (<code>gemini-forward</code>, plus built-in <code>split-eng</code> preset), 1-word launchers (<code>chief</code>, <code>eng</code>, <code>agent-os-preset</code>, <code>cockpit</code>, <code>wt-new</code>), and <code>vm-ops</code> disk preflight on Linux.</p>
+cd ~/dual-plane-agent-os
+python3 core/bin/set_models.py status</code></pre>
+        <p>Pass <code>--with-optional</code> for workflow/cockpit/spawner/hooks, <code>--pack vm-ops</code> on Linux for the pack and spawner only, or <code>--prune-optional</code> to remove optional files. Ordinary upgrades refresh only already-installed optional files.</p>
       </div>
 
       <div class="tab-panel" id="i-win">
         <p>Tell any AI agent <code>install https://github.com/Xiaolin-Li/dual-plane-agent-os</code>, or run in PowerShell 5.1 / 7:</p>
 <pre><code>git clone https://github.com/Xiaolin-Li/dual-plane-agent-os.git "$env:USERPROFILE\dual-plane-agent-os"
-cd "$env:USERPROFILE\dual-plane-agent-os"; python install.py</code></pre>
-        <p>Safely merges <code>~/.copilot/settings.json</code> (preserving explicit user overrides), upgrades managed instructions cleanly, and wires <code>chief</code>, <code>eng</code>, <code>agent-os-preset</code>, <code>cockpit</code>, and <code>wt-new</code> into your PowerShell <code>$PROFILE</code>.</p>
+cd "$env:USERPROFILE\dual-plane-agent-os"
+python core/bin/set_models.py status</code></pre>
+        <p>Use <code>-WithOptional</code> / <code>-PruneOptional</code> with <code>install.ps1</code> (or <code>--with-optional</code> / <code>--prune-optional</code> with <code>install.py</code>).</p>
       </div>
 
       <div class="tab-panel" id="i-test">
         <p><code>install.py</code> runs the full verification suite automatically, or invoke it manually anytime:</p>
 <pre><code>python3 -m unittest discover -s tests -v</code></pre>
-        <p>Open a new terminal and type <code>chief</code> (<code>#1</code> Principal), <code>eng</code> (follows <code>deep-builder</code> in <code>~/.copilot/settings.json</code>), <code>agent-os-preset</code> (inspect or switch between <code>gemini-forward</code> and <code>split-eng</code>), or <code>cockpit</code>.</p>
+        <p>All roles use <code>long_context</code>. With <code>balanced</code> (default), the Principal uses Gemini xhigh; general-purpose and editorial use Gemini high; builder and critics use Astra xhigh; task uses Astra high; scout and explore use Sol high and medium. <code>gemini-forward</code> moves builder, task and scouts to Gemini; critics stay on Astra.</p>
       </div>
     </div>
+    <p>Run <code>python install.py --adopt-legacy</code> for one-step atomic install or upgrade: fresh installs and untouched <code>legacy (...)</code> presets adopt <code>balanced</code>, while any <code>custom</code> or <code>inherit</code> routing stays untouched (rechecked atomically against the exact file on disk). Use <code>--sync-models</code> only to force-overwrite custom routing.</p>
   </section>
 
   <section id="daily">
@@ -283,20 +287,20 @@ cd "$env:USERPROFILE\dual-plane-agent-os"; python install.py</code></pre>
           <tr>
             <td><strong>New investigation, design, or communication task</strong></td>
             <td>Start your interactive Principal session and state the outcome.</td>
-            <td>Principal dispatches <code>source-scout</code> (read-only) → aligns crisp scope → delegates deep coding to <code>deep-builder</code> → checks via <code>clean-verifier</code> → delivers plain-language output.</td>
+            <td>Keep small in-context edits in <code>#1</code>. For multi-file build/test loops, hand <code>deep-builder</code> verified <code>file:line</code> locators, invariants, and verification commands. Checkpoint Principal milestones in <code>SPINE.md</code>; reserve <code>.work/receipt.json</code> for the builder.</td>
           </tr>
           <tr>
-            <td><strong>Multi-stage repeatable build &amp; verify loop</strong></td>
-            <td>Ask the Principal to run <code>dual-plane-mission</code> (or run <code>copilot workflow run dual-plane-mission</code>).</td>
-            <td>Executes <code>Scout → Frame → Build → Verify → Present</code> with crash-resumable journaling, optional human plan pause, and max 2–3 bounded verify-fix rounds.</td>
+            <td><strong>Optional resumable pipeline</strong></td>
+            <td>Ask the Principal to run <code>dual-plane-mission</code> via <code>/workflows</code>, or pass a JSON file <code>{"goal":"Verify the release","workDir":"."}</code> with <code>copilot workflow run dual-plane-mission --args '@args.json'</code>.</td>
+            <td>Executes <code>Scout → Frame → Build → Verify → Present</code> with durable journaling and a hard 2-pass verification cap.</td>
           </tr>
           <tr>
-            <td><strong>Isolated worktree or detached cloud VM job</strong></td>
+            <td><strong>Optional detached worktree/VM job</strong></td>
             <td>Write <code>.work/brief.json</code> and call <code>python3 ~/.agent-os/core/bin/spawn_worker.py --brief .work/brief.json</code>.</td>
             <td>Auto-detects <code>copilot</code>, <code>claude</code>, or <code>codex</code>, strips parent session lock env vars, runs headless, and validates <code>.work/receipt.json</code> on exit.</td>
           </tr>
           <tr>
-            <td><strong>Tracking multiple parallel projects &amp; deliverables</strong></td>
+            <td><strong>Optional multi-project board</strong></td>
             <td>Run <code>python3 ~/.agent-os/core/bin/cockpit.py --roots ~/projects --html ~/.agent-os/cockpit.html</code>.</td>
             <td>Scans <code>.work/</code> contracts, <code>SPINE.md</code>, recent HTML deliverables, watchdogs, and 7-day model routing telemetry into one light-theme page.</td>
           </tr>
@@ -327,8 +331,8 @@ cd "$env:USERPROFILE\dual-plane-agent-os"; python install.py</code></pre>
           </tr>
           <tr>
             <td><strong>Repeatable multi-stage build &amp; verify</strong></td>
-            <td>Native Dynamic Workflow (<code>dual-plane-mission</code>)</td>
-            <td>Deterministic JS code advances <code>Scout → Frame → Build → Verify → Present</code> with durable step journaling and a hard 2–3 round cap.</td>
+            <td>Optional Dynamic Workflow (<code>dual-plane-mission</code>)</td>
+            <td>Pass 1 audits the raw artifacts. Pass 2 checks closure and new High regressions; unresolved defects escalate.</td>
           </tr>
           <tr>
             <td><strong>Waiting on external state (CI, PRs, deploys)</strong></td>
@@ -337,7 +341,7 @@ cd "$env:USERPROFILE\dual-plane-agent-os"; python install.py</code></pre>
           </tr>
           <tr>
             <td><strong>Strict test-driven sprint backstop</strong></td>
-            <td>Opt-in <code>core/hooks/continuation_gate.py</code> (<code>agentStop</code> / <code>Stop</code> hook + <code>.work/mission-gate.json</code>)</td>
+            <td>Opt-in <code>optional/hooks/continuation_gate.py</code> (<code>agentStop</code> / <code>Stop</code> hook + <code>.work/mission-gate.json</code>)</td>
             <td>Blocks premature exit only while required checks fail and workspace state advances; auto-halts on zero state delta or <code>.work/NEED_HUMAN.md</code>.</td>
           </tr>
         </tbody>
@@ -369,10 +373,10 @@ cd "$env:USERPROFILE\dual-plane-agent-os"; python install.py</code></pre>
   <section id="verifiers">
     <h2>6. Plane-0 Verifiers &amp; Cockpit Command Reference</h2>
     <div class="callout">
-      All scripts live in <code>~/.agent-os/core/</code>. Static checks need only Python 3 stdlib; adding <code>--render</code> runs headless browser DOM, JS console, overflow, and screenshot checks when Playwright is installed.
+      Static checks need only Python 3 stdlib. Missing targets are errors; local raw <code>.md</code> links produce one warning per page. <code>--render</code> reuses one Chromium browser across files and checks desktop and mobile paint even without screenshots. <code>--require-render</code> implies render. <code>--max-height</code> warns above 15000 desktop pixels by default (0 disables); <code>--strict-warnings</code> fails on warnings. Viewport captures are required when saving screenshots; a failed desktop full-page capture is a warning, not a cropped replacement.
     </div>
 <pre><code># 1. Verify any HTML deliverable (static + optional Playwright render &amp; screenshots)
-python3 ~/.agent-os/core/verifiers/verify_html.py --render --screenshot-dir .work/shots report.html
+python3 ~/.agent-os/core/verifiers/verify_html.py --require-render --strict-warnings --screenshot-dir .work/shots report.html
 
 # 2. Verify PR diff scope, secret hygiene, and passing test receipt
 python3 ~/.agent-os/core/verifiers/verify_pr_scope.py --repo . --base origin/main --receipt .work/receipt.json
@@ -384,7 +388,7 @@ python3 ~/.agent-os/core/verifiers/check_artifact.py delta .work/receipt_r1.json
 # 4. Zero-token event-gated delta probe (exit 0 = changed, exit 2 = unchanged)
 python3 ~/.agent-os/core/verifiers/watch_delta.py --cmd "git ls-remote origin main" --state /tmp/state.json
 
-# 5. Generate live Mission &amp; Deliverable Cockpit across your workspace roots
+# 5. Optional: generate a Mission &amp; Deliverable Cockpit across your workspace roots
 python3 ~/.agent-os/core/bin/cockpit.py --roots ~/projects --html ~/.agent-os/cockpit.html</code></pre>
   </section>
 </div>

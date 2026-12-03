@@ -408,7 +408,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--sessions-db",
         type=pathlib.Path,
-        default=pathlib.Path.home() / ".copilot" / "session-store.db",
+        default=pathlib.Path(os.environ.get("COPILOT_HOME") or pathlib.Path.home() / ".copilot").expanduser() / "session-store.db",
     )
     parser.add_argument("--html", type=pathlib.Path, default=None, help="Write standalone light-theme HTML board to path.")
     parser.add_argument("--json", action="store_true")

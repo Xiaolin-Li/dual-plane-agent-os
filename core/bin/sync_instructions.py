@@ -33,6 +33,7 @@ LEGACY_HEADING = "# Dual-Plane Orchestration & Autonomous Continuation"
 KNOWN_LEGACY_SHA256: set[str] = {
     "5c114662f3bf79af59111cc8dd1b122ddfb889f9cf3a440d1032db5f6d673887",
     "6fe64ebac53256baabd61baa230c8b31a90312af18df8e8da881fc8cb5e5b274",
+    "b2c5ee702f8a1079d44ca848563d988922397926883ce11258c74c2acce982d6",  # v2.2.1
 }
 
 
@@ -44,8 +45,8 @@ def _hash_block(text: str) -> str:
     return hashlib.sha256(_normalize_block(text).encode("utf-8")).hexdigest()
 
 
-def _fence_mask(lines: list[str]) -> list[bool]:
-    """Return True for each line index that lies inside (or is a delimiter of) a fenced code block."""
+def _fence_mask(lines: list[str]) -> tuple[list[bool], bool]:
+    """Return masked lines and whether EOF is still inside a fence."""
     in_fence = False
     fence_char = ""
     fence_len = 0
@@ -69,7 +70,7 @@ def _fence_mask(lines: list[str]) -> list[bool]:
                 in_fence = False
                 fence_char = ""
                 fence_len = 0
-    return masked
+    return masked, in_fence
 
 
 def _atomic_write_text(path: pathlib.Path, content: str, *, backup: bool) -> None:
@@ -104,11 +105,19 @@ def sync_instructions(
         _atomic_write_text(target_path, content, backup=False)
         return "created", f"Created managed instructions -> {target_path}"
 
-    raw = target_path.read_text(encoding="utf-8")
+    raw = target_path.read_bytes().decode("utf-8")
+    bom = "\ufeff" if raw.startswith("\ufeff") else ""
+    raw = raw.removeprefix(bom)
     newline = "\r\n" if "\r\n" in raw else "\n"
-    trailing_nl = raw.endswith("\n")
-    lines = raw.replace("\r\n", "\n").splitlines()
-    masked = _fence_mask(lines)
+    original_lines = raw.splitlines(keepends=True)
+    lines = [line.rstrip("\r\n") for line in original_lines]
+    masked, open_fence = _fence_mask(lines)
+
+    def replace_span(start: int, end: int) -> str:
+        # Preserve every byte outside the replaced lines, even in mixed-EOL files.
+        ending = original_lines[end - 1][len(lines[end - 1]):]
+        return ("".join(original_lines[:start]) + (ending or newline).join(managed_lines)
+                + ending + "".join(original_lines[end:]))
 
     starts = [i for i, ln in enumerate(lines) if not masked[i] and ln.strip() == START_MARKER]
     ends = [i for i, ln in enumerate(lines) if not masked[i] and ln.strip() == END_MARKER]
@@ -120,54 +129,37 @@ def sync_instructions(
                 "skipped",
                 f"Ambiguous or unmatched Dual-Plane markers in {target_path}; left untouched for manual review.",
             )
-        new_lines = lines[: starts[0]] + managed_lines + lines[ends[0] + 1 :]
-        new_raw = newline.join(new_lines) + (newline if trailing_nl or not new_lines else "")
+        new_raw = replace_span(starts[0], ends[0] + 1)
         if new_raw == raw:
             return "unchanged", f"Managed instructions already up to date: {target_path}"
-        _atomic_write_text(target_path, new_raw, backup=True)
+        _atomic_write_text(target_path, bom + new_raw, backup=True)
         return "updated", f"Updated managed instructions block -> {target_path}"
 
     # Case 2: No markers — check for legacy heading outside code fences
     legacy_idxs = [i for i, ln in enumerate(lines) if not masked[i] and ln.strip() == LEGACY_HEADING]
     if legacy_idxs:
+        if len(legacy_idxs) != 1:
+            return "skipped", f"Multiple legacy Dual-Plane headings in {target_path}; left untouched."
         allowed_hashes = set(KNOWN_LEGACY_SHA256)
         if extra_legacy_hashes:
             allowed_hashes |= extra_legacy_hashes
 
-        matched_span: tuple[int, int] | None = None
-        for idx in legacy_idxs:
-            # Scan candidate end lines (exact block length matches known legacy hashes without eating trailing user sections)
-            for end in range(idx + 1, len(lines) + 1):
-                candidate = "\n".join(lines[idx:end])
-                if _hash_block(candidate) in allowed_hashes:
-                    if matched_span is not None:
-                        return (
-                            "skipped",
-                            f"Multiple legacy Dual-Plane blocks found in {target_path}; left untouched.",
-                        )
-                    matched_span = (idx, end)
-                    break
-
-        if matched_span is None:
-            return (
-                "skipped",
-                f"Custom/edited '{LEGACY_HEADING}' section found in {target_path}; left byte-for-byte untouched. "
-                f"Review latest snippet at {snippet_path}.",
-            )
-
-        s_idx, e_idx = matched_span
-        new_lines = lines[:s_idx] + managed_lines + lines[e_idx:]
-        new_raw = newline.join(new_lines) + (newline if trailing_nl else newline)
-        _atomic_write_text(target_path, new_raw, backup=True)
-        return "migrated", f"Migrated exact legacy instructions block to managed markers -> {target_path}"
+        idx = legacy_idxs[0]
+        for end in range(idx + 1, len(lines) + 1):
+            if _hash_block("\n".join(lines[idx:end])) in allowed_hashes:
+                _atomic_write_text(target_path, bom + replace_span(idx, end), backup=True)
+                return "migrated", f"Migrated exact legacy instructions block to managed markers -> {target_path}"
+        return (
+            "skipped",
+            f"Custom/edited '{LEGACY_HEADING}' section found in {target_path}; left byte-for-byte untouched. "
+            f"Review latest snippet at {snippet_path}.",
+        )
 
     # Case 3: Clean append
-    prefix = lines[:]
-    while prefix and prefix[-1].strip() == "":
-        prefix.pop()
-    new_lines = (prefix + [""] + managed_lines) if prefix else managed_lines
-    new_raw = newline.join(new_lines) + newline
-    _atomic_write_text(target_path, new_raw, backup=True)
+    if open_fence:
+        return "skipped", f"Unclosed Markdown fence at EOF in {target_path}; close it and rerun. File left untouched."
+    separator = "" if not raw or raw.endswith(newline * 2) else (newline if raw.endswith("\n") else newline * 2)
+    _atomic_write_text(target_path, bom + raw + separator + newline.join(managed_lines) + newline, backup=True)
     return "updated", f"Added Dual-Plane orchestration block -> {target_path}"
 
 

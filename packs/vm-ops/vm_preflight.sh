@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# packs/vm-ops/vm_preflight.sh — Health and disk-space preflight for Linux / Azure VM hosts.
+# packs/vm-ops/vm_preflight.sh — Health and disk-space preflight for Linux VM hosts.
 # Prevents silent agent/service failures caused by full root disks or missing CLI binaries.
 set -euo pipefail
 
