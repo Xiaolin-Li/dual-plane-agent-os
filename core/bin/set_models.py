@@ -141,6 +141,16 @@ def _atomic_write_json(path: pathlib.Path, content: str, prev_stat: tuple[int, i
     return True
 
 
+def _fill_harness_controls(data: dict, preset: dict) -> None:
+    for field in ("toolSearch", "contextManagementTools"):
+        data.setdefault(field, preset.get(field, True))
+    footer = data.setdefault("footer", {})
+    if isinstance(footer, dict):
+        for field in ("showModelEffort", "showContextWindow", "showYolo", "showSchedules"):
+            footer.setdefault(field, preset.get("footer", {}).get(field, True))
+    data.setdefault("subagents", {}).setdefault("maxDepth", preset["subagents"].get("maxDepth", 1))
+
+
 def apply_preset(
     settings_path: pathlib.Path,
     preset: dict,
@@ -177,24 +187,21 @@ def apply_preset(
 
     # Do not rewrite an untouched migration candidate for unrelated UI defaults.
     was_legacy = _legacy_preset(before)
-    effective_sync = sync_existing or (adopt_legacy and was_legacy is not None)
+    effective_sync = not before or sync_existing or (adopt_legacy and was_legacy is not None)
+    preset_sub = preset["subagents"]
+    sub = data.setdefault("subagents", {})
+    if not isinstance(sub, dict):
+        raise ValueError(f"{settings_path}: 'subagents' must be a JSON object")
     if effective_sync or not was_legacy:
         data.setdefault("experimental", True)
         data.setdefault("showReasoning", True)
+        _fill_harness_controls(data, preset)
     for field, fallback in (("effortLevel", "xhigh"), ("contextTier", "long_context")):
         if effective_sync and field in preset and data.get(field) != preset[field]:
             changes.append(f"{field}: {data.get(field, '<unset>')} -> {preset[field]}")
             data[field] = preset[field]
         else:
             data.setdefault(field, preset.get(field, fallback))
-    footer = data.setdefault("footer", {})
-    if isinstance(footer, dict):
-        footer.setdefault("showModelEffort", preset.get("footer", {}).get("showModelEffort", True))
-
-    preset_sub = preset["subagents"]
-    sub = data.setdefault("subagents", {})
-    if not isinstance(sub, dict):
-        raise ValueError(f"{settings_path}: 'subagents' must be a JSON object")
     sub.setdefault("maxConcurrency", preset_sub.get("maxConcurrency", 4))
     sub.setdefault("contextManagementTools", preset_sub.get("contextManagementTools", True))
     agents = sub.setdefault("agents", {})
@@ -232,9 +239,13 @@ def apply_preset(
     # Keep sparse custom routing distinguishable on future installs too. Never
     # manufacture an "untouched shipped preset" by filling its missing fields.
     if not effective_sync and before and not was_legacy and _legacy_preset(data) and not _legacy_preset(preset):
-        print("Preserved sparse custom settings: filling missing fields would make them look like a legacy preset.",
+        print("Preserved custom routing: filling missing fields would make it look like a legacy preset.",
               file=sys.stderr)
-        return False, []
+        data = copy.deepcopy(before)
+        _fill_harness_controls(data, preset)
+        if _legacy_preset(data):  # Complete legacy routing missing only its identity-bearing footer flag.
+            data["footer"].pop("showModelEffort")
+        changes.clear()
     if data == before and settings_path.exists():
         return False, []
 
@@ -317,6 +328,12 @@ def detect_status(settings_path: pathlib.Path, presets: dict[str, pathlib.Path])
     return {
         "settings_path": str(settings_path),
         "active_preset": exact_match or legacy or "custom",
+        "harness_controls": {
+            "toolSearch": data.get("toolSearch"),
+            "contextManagementTools": data.get("contextManagementTools"),
+            "maxDepth": (data.get("subagents") or {}).get("maxDepth"),
+            "footer": data.get("footer", {}),
+        },
         "is_legacy_default": legacy is not None,
         "closest_preset": best_base,
         "diffs_from_closest": best_diffs,

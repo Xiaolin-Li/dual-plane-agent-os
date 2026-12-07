@@ -15,6 +15,8 @@ param(
   [switch]$AdoptLegacy,
   [switch]$WithOptional,
   [switch]$PruneOptional,
+  [switch]$NoHooks,
+  [switch]$PruneHooks,
   [switch]$SkipSettingsMerge,
   [switch]$SkipProfile
 )
@@ -58,6 +60,8 @@ $coreDst = Join-Path $AgentOsHome 'core'
 $payloadArgs = @('--target-home', $TargetHome, '--copilot-home', $CopilotHome)
 if ($WithOptional) { $payloadArgs += '--with-optional' }
 if ($PruneOptional) { $payloadArgs += '--prune-optional' }
+if ($NoHooks) { $payloadArgs += '--no-hooks' }
+if ($PruneHooks) { $payloadArgs += '--prune-hooks' }
 $payload = Join-Path $RepoRoot 'scripts\install_payload.py'
 & $Py -B $payload @payloadArgs
 if ($LASTEXITCODE -ne 0) { throw "Payload installation failed with exit code $LASTEXITCODE" }
@@ -86,12 +90,13 @@ if (-not $SkipSettingsMerge) {
 & $Py -B $payload @payloadArgs --retire-only
 if ($LASTEXITCODE -ne 0) { throw "Preset cleanup failed with exit code $LASTEXITCODE" }
 
-# 6. Wire 1-word PowerShell launchers (chief, eng, agent-os-preset, cockpit, wt-new) into PS 7 & PS 5.1 profiles
+# 6. Wire the shared launcher file into PS 7 & PS 5.1 profiles
 if (-not $SkipProfile -and $TargetHome -eq $env:USERPROFILE) {
   $launcherPath = Join-Path $AgentOsHome 'core\launchers\launchers.ps1'
   $marker = '# >>> dual-plane-agent-os launchers >>>'
   $endMarker = '# <<< dual-plane-agent-os launchers <<<'
-  $block = "`r`n$marker`r`nif (Test-Path '$launcherPath') { . '$launcherPath' }`r`n$endMarker`r`n"
+  $escapedLauncherPath = $launcherPath.Replace("'", "''")
+  $block = "`r`n$marker`r`nif (Test-Path -LiteralPath '$escapedLauncherPath') { . '$escapedLauncherPath' }`r`n$endMarker`r`n"
 
   $profiles = @($PROFILE)
   $docsDir = [Environment]::GetFolderPath('MyDocuments')
@@ -110,7 +115,7 @@ if (-not $SkipProfile -and $TargetHome -eq $env:USERPROFILE) {
       continue
     }
     Add-Content -Path $prof -Value $block -Encoding UTF8
-    Write-Output "  [ok] Wired launchers (chief, eng, agent-os-preset, cockpit, wt-new) -> $prof"
+    Write-Output "  [ok] Wired launchers (chief, eng, agent-os-preset, agent-os-doctor, cockpit, wt-new) -> $prof"
   }
 }
 

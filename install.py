@@ -27,6 +27,8 @@ def main(argv: list[str] | None = None) -> int:
     pack.add_argument("--no-vm-pack", action="store_true", help=argparse.SUPPRESS)  # former opt-out
     parser.add_argument("--with-optional", action="store_true", help="Install all optional tools.")
     parser.add_argument("--prune-optional", action="store_true", help="Remove optional tools instead of updating them.")
+    parser.add_argument("--no-hooks", action="store_true", help="Leave session hook registration unchanged.")
+    parser.add_argument("--prune-hooks", action="store_true", help="Remove only the unedited managed hook registration.")
     parser.add_argument("--dry-run", action="store_true", help="Print the native installer command without running it.")
     parser.add_argument("--skip-tests", action="store_true", help="Skip post-install unittest check.")
     args = parser.parse_args(argv)
@@ -73,6 +75,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.prune_optional:
             cmd += ["--prune-optional"]
 
+    if args.no_hooks:
+        cmd += ["-NoHooks" if system == "windows" else "--no-hooks"]
+    if args.prune_hooks:
+        cmd += ["-PruneHooks" if system == "windows" else "--prune-hooks"]
     if args.dry_run:
         print(subprocess.list2cmdline(cmd))
         return 0

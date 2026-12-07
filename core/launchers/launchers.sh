@@ -79,7 +79,7 @@ PY
   [ -n "$eff" ] && cli_args+=(--reasoning-effort "$eff")
   [ -n "$ctx" ] && cli_args+=(--context "$ctx")
   cli_args+=(--yolo "$@")
-  _agent_os_run_cli "${cli_args[@]}"
+  AGENT_OS_ROLE=builder _agent_os_run_cli "${cli_args[@]}"
 }
 
 # Inspect or switch Dual-Plane Agent OS model presets (updates ~/.copilot/settings.json cleanly)
@@ -94,6 +94,10 @@ agent-os-preset() {
   else
     "$py" "$script" apply "$@"
   fi
+}
+
+agent-os-doctor() {
+  "$(_agent_os_python)" -B "$HOME/.agent-os/core/bin/session_doctor.py" "$@"
 }
 
 # Unified Mission & Deliverable Cockpit (scans current directory by default)

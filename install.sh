@@ -31,7 +31,7 @@ while [ $# -gt 0 ]; do
     --models) MODELS_FILE="$2"; shift 2 ;;
     --sync-models) SYNC_MODELS=1; shift ;;
     --adopt-legacy) ADOPT_LEGACY=1; shift ;;
-    --with-optional|--prune-optional) PAYLOAD_ARGS+=("$1"); shift ;;
+    --with-optional|--prune-optional|--no-hooks|--prune-hooks) PAYLOAD_ARGS+=("$1"); shift ;;
     --skip-settings-merge) SKIP_SETTINGS=1; shift ;;
     --skip-profile) SKIP_PROFILE=1; shift ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -85,7 +85,7 @@ if [ "$SKIP_SETTINGS" -eq 0 ]; then
 fi
 "$PYTHON_BIN" -B "$SCRIPT_DIR/scripts/install_payload.py" "${PAYLOAD_ARGS[@]}" --retire-only
 
-# 6. Wire 1-word shell launchers (chief, eng, agent-os-preset, cockpit, wt-new) into bash/zsh profiles
+# 6. Wire the shared launcher file into bash/zsh profiles
 if [ "$SKIP_PROFILE" -eq 0 ]; then
   MARKER="# >>> dual-plane-agent-os launchers >>>"
   END_MARKER="# <<< dual-plane-agent-os launchers <<<"
@@ -111,7 +111,7 @@ if [ "$SKIP_PROFILE" -eq 0 ]; then
         printf '[ -f "$HOME/.agent-os/core/launchers/launchers.sh" ] && source "$HOME/.agent-os/core/launchers/launchers.sh"\n'
         printf "%s\n" "$END_MARKER"
       } >> "$rc"
-      echo "  [ok] Wired launchers (chief, eng, agent-os-preset, cockpit, wt-new) -> $rc"
+      echo "  [ok] Wired launchers (chief, eng, agent-os-preset, agent-os-doctor, cockpit, wt-new) -> $rc"
     else
       echo "  [ok] Launchers already wired -> $rc"
     fi

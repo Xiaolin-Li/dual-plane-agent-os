@@ -1,4 +1,4 @@
-# Dual-Plane Agent OS · v2.4.0
+# Dual-Plane Agent OS · v2.5.0
 
 A lightweight, harness-native operating system for coding and engineering agents. Its [core operating contract](core/AGENTS.md) enforces whole-system invariant checks over symptom patching, single-brain ownership without parallel tool-less reasoning clones, and an end-user rendered-state gate for human-facing artifacts. Open [START-HERE.html](START-HERE.html) in a browser for the architecture diagram and interactive operator handbook.
 
@@ -9,7 +9,9 @@ When a user asks to **install or update `https://github.com/Xiaolin-Li/dual-plan
 1. **Clone or fast-forward update.** `git clone https://github.com/Xiaolin-Li/dual-plane-agent-os.git`. If the checkout exists, check `git status --short` and stop on a dirty tree. Run `git pull --ff-only` from the clean checkout; stop if it fails.
 2. **Install or upgrade safely.** From the updated checkout, run `python install.py --adopt-legacy` (use `python3` on POSIX if needed). This is atomic and safe: fresh installs receive `balanced`, untouched `legacy (...)` defaults upgrade to `balanced`, and any `custom` or `inherit` routing is preserved untouched. (For forced overwrite regardless of edits, use `--sync-models`; for fill-missing only, omit `--adopt-legacy`.)
 3. **Verify and report.** The installer runs the unit tests automatically. Run `python core/bin/set_models.py status` for reporting only — if it reports `custom`, mention `agent-os-preset balanced` as optional.
-4. **Report back:** confirm installed scope, unit test pass count and active preset. Open a **new terminal** and run `chief`, `eng`, or `agent-os-preset`.
+4. **Report back:** confirm installed scope, unit test pass count and active preset. Open a **new terminal** and run `chief`, `eng`, or `agent-os-doctor`.
+
+Both presets enable `toolSearch`, `contextManagementTools`, footer indicators (model effort, context window, permission mode and schedules), and `subagents.maxDepth: 1`. Even `--sync-models` preserves explicit harness choices. Tool search defers unused MCP tool schemas on responses-surface models (substantially lowering Turn-0 tool-definition tokens), while chat-surface models cleanly fall back without losing tools.
 
 ## Core vs Optional
 
@@ -19,6 +21,8 @@ When a user asks to **install or update `https://github.com/Xiaolin-Li/dual-plan
 | `--with-optional` | `dual-plane-mission` (native `@github/copilot-sdk/extension` workflow), `cockpit.py`, `spawn_worker.py` and the continuation hook with its example configuration. |
 | `--pack vm-ops` (Linux) | VM preflight and background runner, plus `spawn_worker.py` only. |
 | `--prune-optional` | Remove the installed optional files. Pruning takes precedence; the VM background runner requires the spawner. |
+| Core session hooks | `guardrails.py` registers four narrow hooks under `$COPILOT_HOME/hooks/agent-os.json`: a one-time post-compaction anchor, approval for schedules of 15 minutes or less, a nudge every fourth Main edit to one file, and a nudge from the third verifier run. Ordinary turns stay silent. |
+| `--no-hooks` / `--prune-hooks` | Skip registration (leave existing hooks alone) / remove only the unedited managed registration. PowerShell: `-NoHooks` / `-PruneHooks`. |
 
 Use the switches with `python install.py` or `bash install.sh`. With `install.ps1`, use `-WithOptional` or `-PruneOptional`. Ordinary reinstalls fill missing model fields and preserve explicit routing (including `inherit`).
 
@@ -36,6 +40,14 @@ All roles use `long_context`. `eng` follows `deep-builder` in `settings.json`; `
 | `clean-verifier`, `code-review`, `rubber-duck` | `gpt-6.2-astra` xhigh | `gpt-6.2-astra` xhigh |
 
 `agent-os-preset list` shows the recipes; `agent-os-preset` shows active routing. Switch with `agent-os-preset balanced` or `agent-os-preset gemini-forward`. `wt-new <repo> <branch>` creates an isolated worktree. Installing the optional tools enables `cockpit`.
+
+**5-second handoff.** Check the footer context % or `get_context_remaining`. After compaction, or when changing tracks after a major milestone, put four fields in `SPINE.md` or the living spec: exact artifact/PR/revision, proved invariants, open human decisions, next authorized step. Give the user a command they can paste in a new terminal:
+
+```bash
+chief -i "Read SPINE.md and take the next authorized step."
+```
+
+In the current terminal, `/clear` or `new_context` can start fresh from the same spec. Run `agent-os-doctor` for a read-only check of settings, recent traces and instruction size; use `--days 7 --roots . --json` for a scoped report.
 
 ## Plane-0 Checks
 

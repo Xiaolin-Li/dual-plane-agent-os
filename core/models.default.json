@@ -2,12 +2,18 @@
   "preset": "balanced",
   "effortLevel": "xhigh",
   "contextTier": "long_context",
+  "toolSearch": true,
+  "contextManagementTools": true,
   "footer": {
-    "showModelEffort": true
+    "showModelEffort": true,
+    "showContextWindow": true,
+    "showYolo": true,
+    "showSchedules": true
   },
   "principalModel": "gemini-4-neon",
   "subagents": {
     "maxConcurrency": 4,
+    "maxDepth": 1,
     "contextManagementTools": true,
     "agents": {
       "explore":            { "model": "gpt-6.2-sol",   "effortLevel": "medium", "contextTier": "long_context" },

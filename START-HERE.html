@@ -135,7 +135,7 @@
 <body>
 <div class="wrap">
   <div class="topbar">
-    <div class="brand">Dual-Plane Agent OS · v2.4.0</div>
+    <div class="brand">Dual-Plane Agent OS · v2.5.0</div>
     <nav class="topnav" aria-label="Handbook navigation">
       <a href="#why">Why It Works</a>
       <a href="#architecture">Architecture</a>
@@ -169,7 +169,7 @@
       </div>
       <div class="pitch-item">
         <strong>3. Core + Pluggable Packs</strong>
-        <span>Fresh installs deploy Core only: four agents, a writing skill, Plane-0 tools and contracts, launchers, presets, and instructions. The workflow, cockpit, spawner and hooks are opt-in.</span>
+        <span>Fresh installs deploy Core only: four agents, a writing skill, Plane-0 tools and contracts, launchers, presets, instructions and session guardrails. The workflow, cockpit, spawner and continuation hook are opt-in.</span>
       </div>
     </div>
   </header>
@@ -239,7 +239,7 @@
 
   <section id="install">
     <h2>2. Install or Update in One Prompt (For AI Agents)</h2>
-    <p>Clone the repository for a fresh install. For an update, stop on a dirty checkout or a failed <code>git pull --ff-only</code>. Before running the installer, classify the untouched settings with the updated checkout's <code>python core/bin/set_models.py status</code>. Stop if status fails.</p>
+    <p>Clone the repository for a fresh install. For an update, stop on a dirty checkout or a failed <code>git pull --ff-only</code>. From the clean checkout, run <code>python install.py --adopt-legacy</code>.</p>
     <div data-tabs>
       <div class="tab-bar" role="tablist">
         <button class="tab-btn" role="tab" aria-selected="true" data-tab="i-linux">Linux / Cloud VM / macOS</button>
@@ -249,17 +249,40 @@
 
       <div class="tab-panel active" id="i-linux">
         <p>Tell any AI agent <code>install https://github.com/Xiaolin-Li/dual-plane-agent-os</code>, or run directly on Linux / Cloud VM / macOS:</p>
-<pre><code>git clone https://github.com/Xiaolin-Li/dual-plane-agent-os.git ~/dual-plane-agent-os
-cd ~/dual-plane-agent-os
-python3 core/bin/set_models.py status</code></pre>
-        <p>Pass <code>--with-optional</code> for workflow/cockpit/spawner/hooks, <code>--pack vm-ops</code> on Linux for the pack and spawner only, or <code>--prune-optional</code> to remove optional files. Ordinary upgrades refresh only already-installed optional files.</p>
+        <p>Fresh install:</p>
+<pre><code>git clone https://github.com/Xiaolin-Li/dual-plane-agent-os.git ~/dual-plane-agent-os &amp;&amp;
+  cd ~/dual-plane-agent-os &amp;&amp; python3 install.py --adopt-legacy</code></pre>
+        <p>Update:</p>
+<pre><code>repo=~/dual-plane-agent-os
+changes=$(git -C "$repo" status --porcelain --untracked-files=all) &amp;&amp;
+if [ -n "$changes" ]; then
+  echo 'Dirty checkout; update stopped.' &gt;&amp;2; false
+else
+  git -C "$repo" pull --ff-only &amp;&amp; python3 "$repo/install.py" --adopt-legacy
+fi</code></pre>
+        <p>Pass <code>--with-optional</code> for the workflow, cockpit, spawner and continuation hook; <code>--pack vm-ops</code> on Linux for the pack and spawner only; or <code>--prune-optional</code> to remove optional files. Ordinary upgrades refresh only already-installed optional files.</p>
       </div>
 
       <div class="tab-panel" id="i-win">
         <p>Tell any AI agent <code>install https://github.com/Xiaolin-Li/dual-plane-agent-os</code>, or run in PowerShell 5.1 / 7:</p>
-<pre><code>git clone https://github.com/Xiaolin-Li/dual-plane-agent-os.git "$env:USERPROFILE\dual-plane-agent-os"
-cd "$env:USERPROFILE\dual-plane-agent-os"
-python core/bin/set_models.py status</code></pre>
+        <p>Fresh install:</p>
+<pre><code>&amp; {
+  $repo = "$env:USERPROFILE\dual-plane-agent-os"
+  git clone https://github.com/Xiaolin-Li/dual-plane-agent-os.git $repo
+  if ($LASTEXITCODE -ne 0) { throw 'Clone failed; install stopped.' }
+  Set-Location -LiteralPath $repo -ErrorAction Stop
+  python install.py --adopt-legacy
+}</code></pre>
+        <p>Update:</p>
+<pre><code>&amp; {
+  $repo = "$env:USERPROFILE\dual-plane-agent-os"
+  $changes = git -C $repo status --porcelain --untracked-files=all
+  if ($LASTEXITCODE -ne 0) { throw 'Cannot check checkout; update stopped.' }
+  if ($changes) { throw 'Dirty checkout; update stopped.' }
+  git -C $repo pull --ff-only
+  if ($LASTEXITCODE -ne 0) { throw 'Pull failed; update stopped.' }
+  python "$repo\install.py" --adopt-legacy
+}</code></pre>
         <p>Use <code>-WithOptional</code> / <code>-PruneOptional</code> with <code>install.ps1</code> (or <code>--with-optional</code> / <code>--prune-optional</code> with <code>install.py</code>).</p>
       </div>
 
@@ -269,7 +292,9 @@ python core/bin/set_models.py status</code></pre>
         <p>All roles use <code>long_context</code>. With <code>balanced</code> (default), the Principal uses Gemini xhigh; general-purpose and editorial use Gemini high; builder and critics use Astra xhigh; task uses Astra high; scout and explore use Sol high and medium. <code>gemini-forward</code> moves builder, task and scouts to Gemini; critics stay on Astra.</p>
       </div>
     </div>
-    <p>Run <code>python install.py --adopt-legacy</code> for one-step atomic install or upgrade: fresh installs and untouched <code>legacy (...)</code> presets adopt <code>balanced</code>, while any <code>custom</code> or <code>inherit</code> routing stays untouched (rechecked atomically against the exact file on disk). Use <code>--sync-models</code> only to force-overwrite custom routing.</p>
+    <p>Fresh installs and untouched <code>legacy (...)</code> presets adopt <code>balanced</code>; custom routing, including <code>inherit</code>, stays in place. Use <code>--sync-models</code> only to overwrite routing. Check the result with <code>agent-os-preset</code>.</p>
+    <p>Both presets fill missing <code>toolSearch</code>, <code>contextManagementTools</code>, footer indicators (effort, context, permission mode and schedules), and <code>subagents.maxDepth: 1</code>. Tool search defers unused MCP tool schemas on responses-surface models (substantially lowering Turn-0 tool-definition tokens), while chat-surface models cleanly fall back without losing tools.</p>
+    <p><code>guardrails.py</code> stays silent on ordinary turns. It re-anchors once after compaction, asks before short recurring schedules, and flags repeated Main edits or verifier runs. Use <code>--no-hooks</code> to leave registration unchanged, or <code>--prune-hooks</code> to remove the unedited managed file. Run <code>agent-os-doctor</code> for a read-only settings, trace and instruction-size check.</p>
   </section>
 
   <section id="daily">
@@ -332,7 +357,7 @@ python core/bin/set_models.py status</code></pre>
           <tr>
             <td><strong>Repeatable multi-stage build &amp; verify</strong></td>
             <td>Optional Dynamic Workflow (<code>dual-plane-mission</code>)</td>
-            <td>Pass 1 audits the raw artifacts. Pass 2 checks closure and new High regressions; unresolved defects escalate.</td>
+            <td>Pass 1 audits the raw artifacts. Pass 2 is final closure of named defects and new High regressions only; unresolved disagreements go to the human.</td>
           </tr>
           <tr>
             <td><strong>Waiting on external state (CI, PRs, deploys)</strong></td>
@@ -361,10 +386,10 @@ python core/bin/set_models.py status</code></pre>
         </ol>
       </div>
       <div class="card b-p0">
-        <div class="card-h">Option B: Clean Handoff for Long Mega-Sessions (&gt;100 turns)</div>
+        <div class="card-h">Option B: 5-second handoff</div>
         <ol>
-          <li>Ask the old session to write a 1-page <code>SPINE.md</code> (verified truth, deliverable paths, open items) and cancel old recurring timers.</li>
-          <li>Start a fresh Principal session pointing at <code>SPINE.md</code>, shedding hundreds of turns of context rot while retaining verified state.</li>
+          <li>Check <code>get_context_remaining</code> or the footer context %. After compaction or when shifting tracks after a major milestone, record the exact artifact/PR/revision, proved invariants, open human decisions and next authorized step in <code>SPINE.md</code> or the living spec. Cancel obsolete timers.</li>
+          <li>Give the user this line to paste in a new terminal: <code>chief -i "Read SPINE.md and take the next authorized step."</code> Or use <code>/clear</code> / <code>new_context</code> and read the same spec.</li>
         </ol>
       </div>
     </div>

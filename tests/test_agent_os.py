@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -33,6 +34,8 @@ sys.path.insert(0, str(OPTIONAL / "bin"))
 import check_artifact  # noqa: E402
 import cockpit  # noqa: E402
 import continuation_gate  # noqa: E402
+import session_doctor  # noqa: E402
+import guardrails  # noqa: E402
 import set_models  # noqa: E402
 import spawn_worker  # noqa: E402
 import sync_instructions  # noqa: E402
@@ -48,6 +51,7 @@ def setUpModule():
     env = mock.patch.dict(os.environ, HOME=home.name, USERPROFILE=home.name,
                           COPILOT_HOME=str(pathlib.Path(home.name) / ".copilot"))
     env.start()
+    os.environ.pop("AGENT_OS_ROLE", None)
     unittest.addModuleCleanup(env.stop)
 
 
@@ -58,6 +62,329 @@ def bash_for_tests():
             raise unittest.SkipTest("Git Bash not installed")
         return str(shell)
     return "bash"
+
+
+class TestGuardrails(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = pathlib.Path(temp.name)
+        self.state = self.home / "state"
+        self.env = dict(os.environ, HOME=temp.name, USERPROFILE=temp.name, COPILOT_HOME=str(self.home / "cp"),
+                        AGENT_OS_STATE_DIR=str(self.state))
+
+    def hook(self, event=None, raw=None, **data):
+        cmd = [sys.executable, "-B", REPO_ROOT / "core/hooks/guardrails.py"]
+        if event:
+            cmd.extend([event, "--state-dir", self.state])
+        proc = subprocess.run(cmd, input=raw if raw is not None else json.dumps(data), env=self.env,
+                              capture_output=True, text=True)
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+        return json.loads(proc.stdout) if proc.stdout else None
+
+    def test_flag_is_consumed_once_in_its_own_session(self):
+        self.assertIsNone(self.hook(hook_event_name="PreCompact", session_id="abc"))
+        flag = self.state / "compacted-abc.flag"
+        self.assertEqual(json.loads(flag.read_text()), {"summary_count": None})
+        self.assertIsNone(self.hook("user-prompt", sessionId="other"))
+        note = self.hook(hook_event_name="UserPromptSubmit", session_id="abc")
+        self.assertEqual(note, {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                                       "additionalContext": guardrails.ANCHOR}})
+        self.assertFalse(flag.exists())
+        self.assertIsNone(self.hook("user-prompt", sessionId="abc"))
+
+    def test_summary_delta_alone_and_together_with_flag(self):
+        workspace = self.home / "cp/session-state/abc/workspace.yaml"
+        workspace.parent.mkdir(parents=True)
+        for count, compact, expected in ((2, False, False), (2, False, False), (3, False, True),
+                                         (3, False, False), (4, True, True), (4, False, False)):
+            workspace.write_text(f"session: abc\nsummary_count: {count}\n")
+            if compact:
+                self.hook("pre-compact", sessionId="abc")
+            self.assertEqual(bool(self.hook(eventType="userPromptSubmitted", sessionId="abc")), expected)
+
+    def test_flag_and_summary_are_one_event_before_or_after_prompt(self):
+        for timing in ("before", "after"):
+            with self.subTest(timing=timing):
+                workspace = self.home / "cp/session-state" / timing / "workspace.yaml"
+                workspace.parent.mkdir(parents=True)
+                workspace.write_text("summary_count: 7\n")
+                self.hook("pre-compact", sessionId=timing)  # No prior prompt baseline.
+                if timing == "before":
+                    workspace.write_text("summary_count: 8\n")
+                expected = {"additionalContext": guardrails.ANCHOR}
+                self.assertEqual(self.hook("user-prompt", sessionId=timing), expected)
+                self.assertIsNone(self.hook("user-prompt", sessionId=timing))
+                workspace.write_text("summary_count: 8\n")
+                self.assertIsNone(self.hook("user-prompt", sessionId=timing))
+                workspace.write_text("summary_count: 9\n")  # Independent summary-only event.
+                self.assertEqual(self.hook("user-prompt", sessionId=timing), expected)
+                self.assertIsNone(self.hook("user-prompt", sessionId=timing))
+
+    def test_corrupt_state_recovers_and_consumes_flag(self):
+        for bad in ('{"edits":', json.dumps({"summary_count": "bad", "edits": "bad"})):
+            with self.subTest(bad=bad):
+                sid = f"s{abs(hash(bad)) % 1000}"
+                self.hook("pre-compact", sessionId=sid)
+                path = self.state / f"session-{sid}.json"
+                path.write_text(bad)
+                self.assertEqual(self.hook("user-prompt", sessionId=sid), {"additionalContext": guardrails.ANCHOR})
+                self.assertIsNone(self.hook("user-prompt", sessionId=sid))
+                self.assertFalse((self.state / f"compacted-{sid}.flag").exists())
+
+    def test_flag_with_initially_missing_workspace_tracks_observed_baseline(self):
+        # Case 1: workspace not yet written when prompt arrives -> first summary establishes baseline without replay.
+        ws_delay = self.home / "cp/session-state/delay/workspace.yaml"
+        ws_delay.parent.mkdir(parents=True)
+        self.hook("pre-compact", sessionId="delay")
+        anchor = {"additionalContext": guardrails.ANCHOR}
+        self.assertEqual(self.hook("user-prompt", sessionId="delay"), anchor)
+        ws_delay.write_text("summary_count: 1\n")
+        self.assertIsNone(self.hook("user-prompt", sessionId="delay"))
+        ws_delay.write_text("summary_count: 2\n")
+        self.assertEqual(self.hook("user-prompt", sessionId="delay"), anchor)
+
+        # Case 2: no pre-compaction snapshot, workspace already at 1 when prompt arrives -> saves 1, so next bump to 2 fires.
+        ws_vis = self.home / "cp/session-state/vis/workspace.yaml"
+        ws_vis.parent.mkdir(parents=True)
+        self.hook("pre-compact", sessionId="vis")
+        ws_vis.write_text("summary_count: 1\n")
+        self.assertEqual(self.hook("user-prompt", sessionId="vis"), anchor)
+        self.assertIsNone(self.hook("user-prompt", sessionId="vis"))
+        ws_vis.write_text("summary_count: 2\n")
+        self.assertEqual(self.hook("user-prompt", sessionId="vis"), anchor)
+
+    def test_edit_survives_brief_lock_contention(self):
+        lock = self.state / ".session-s.lock"
+        lock.mkdir(parents=True)
+        release = threading.Timer(.8, lock.rmdir)
+        release.start()
+        try:
+            guardrails.handle("post-tool", {"sessionId": "s", "toolName": "edit", "toolArgs": {"path": "a"}}, self.state)
+        finally:
+            release.join()
+        self.assertEqual(json.loads((self.state / "session-s.json").read_text())["edits"], {"a": 1})
+
+    def test_schedule_only_asks_for_unambiguous_short_creates(self):
+        def schedule(name, **args):
+            return self.hook("pre-tool", toolName=name, toolArgs=json.dumps(args))
+        for cadence in ("5m", "15m", "30s", "900sec", "0.2h", "15 min", "0.01day",
+                        "*/5 * * * *", "* * * * *", "0,15,30,45 * * * *", "0-59/5 8-17 * * MON-FRI",
+                        "0-20/10 * * * *", "*/15,10 * * * *", "0,10,20 * * * *", "0,0,15,30 * * * *",
+                        "0-59/19 * * * *", "3,53 * * * *", "5,55 9,10 * * *", "10-11 9 * * *"):
+            field = "cron" if "*" in cadence else "interval"
+            with self.subTest(cadence=cadence):
+                ans = schedule("manage_schedule", action="create", **{field: cadence})
+                self.assertEqual(ans["permissionDecision"], "ask")
+                self.assertIn("watch_delta.py", ans["permissionDecisionReason"])
+        for interval in ("30m", "1h", "1hr", "901s", "often", "0.2", ""):
+            self.assertIsNone(schedule("manage_schedule", action="create", interval=interval, cron="* * * * *"))
+        for cron in ("0 9 * * 1-5", "0 1,3,7 * * *", "*/20 * * * *", "*/0 * * * *", "* * * *",
+                     "0,30 * * * *", "*/30 * * * *", "1,1 * * * *", "1,17,33 * * * *", "* 50 * * *",
+                     "5,55 9 * * *", "unclear * * * *", "*/5,60 * * * *"):
+            self.assertIsNone(schedule("manage_schedule", action="create", cron=cron))
+        for action in ("stop", "list", "wakeup"):
+            self.assertIsNone(schedule("manage_schedule", action=action, interval="1s"))
+        self.assertIsNone(schedule("another_tool", action="create", interval="1s"))
+        self.assertFalse(self.state.exists())
+
+    def test_pre_tool_and_post_tool_native_envelopes(self):
+        args = {"action": "create", "interval": "15m"}
+        decision = {"permissionDecision": "ask", "permissionDecisionReason": guardrails.BRAKE}
+        self.assertEqual(self.hook("pre-tool", toolName="manage_schedule", toolArgs=args), decision)
+        self.assertEqual(self.hook("pre-tool", tool_name="manage_schedule", tool_input=args),
+                         {"hookSpecificOutput": {"hookEventName": "PreToolUse", **decision}})
+        result = {}
+        for sid, event in (("camel", {"eventType": "postToolUse", "toolName": "edit", "toolArgs": {"path": "a"}}),
+                           ("snake", {"hook_event_name": "PostToolUse", "tool_name": "Edit", "tool_input": {"file_path": "a"}})):
+            event["sessionId" if sid == "camel" else "session_id"] = sid
+            for _ in range(3):
+                self.assertIsNone(self.hook(**event))
+            result[sid] = self.hook(**event)
+        self.assertEqual(set(result["camel"]), {"additionalContext"})
+        self.assertEqual(result["snake"], {"hookSpecificOutput": {"hookEventName": "PostToolUse", **result["camel"]}})
+        self.hook("pre-compact", session_id="s")
+        self.assertEqual(self.hook("user-prompt", session_id="s"),
+                         {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": guardrails.ANCHOR}})
+
+    def test_patch_counts_each_target_once_in_hook_and_doctor(self):
+        patch = ("*** Begin Patch\r\n*** Update File: a\r\n@@\r\n+text\r\n*** Add File: b\r\n+file\r\n"
+                 "*** Delete File: c\r\n*** Update File: ./a\r\n@@\r\n+again\r\n*** End Patch")
+        trace = self.home / "events.jsonl"
+        events = []
+        for i, args in enumerate([patch, {"patch": patch}, {"input": patch}, patch], 1):
+            events.append({"type": "tool.execution_start", "data": {"toolName": "apply_patch", "arguments": args}})
+            note = self.hook("post-tool", sessionId="p", toolName="apply_patch", toolArgs=args)
+            if i < 4:
+                self.assertIsNone(note)
+        self.assertEqual(re.findall(r"edited (\w+) 4 times", note["additionalContext"]), ["a", "b", "c"])
+        trace.write_text("\n".join(map(json.dumps, events)))
+        counts = [("a", 4), ("b", 4), ("c", 4)]
+        self.assertEqual(list(session_doctor.scan_session(trace, True)["main_edits"].items()), counts)
+        self.assertEqual(list(json.loads((self.state / "session-p.json").read_text())["edits"].items()), counts)
+
+    def test_main_edits_throttle_and_skip_subagents(self):
+        path = "Work/File.md"
+        for i in range(1, 9):
+            self.assertIsNone(self.hook("post-tool", toolName="edit", sessionId="abc", agentId="child",
+                                        toolArgs={"path": path}))
+            if i % 2:
+                note = self.hook("post-tool", tool_name="Edit", session_id="abc", tool_input={"file_path": path})
+            else:
+                spelling = path.lower() if os.name == "nt" else path
+                patch = f"*** Begin Patch\n*** Update File: {spelling}\n@@\n+text\n*** End Patch"
+                note = self.hook("post-tool", toolName="apply_patch", sessionId="abc", toolArgs=patch)
+            if i % 4:
+                self.assertIsNone(note)
+            else:
+                self.assertIn("churn check", note["additionalContext"])
+                self.assertIn(f" {i} times", note["additionalContext"])
+
+    def test_verifier_third_dispatch_and_session_isolation(self):
+        args = {"agent_type": "clean-verifier"}
+        self.assertIsNone(self.hook("post-tool", tool_name="Agent", session_id="a", agent_id="child", tool_input=args))
+        for sid, tool, expected in (("a", "task", 0), ("a", "Agent", 0), ("b", "task", 0),
+                                    ("a", "task", 3), ("a", "task", 4)):
+            note = self.hook("post-tool", sessionId=sid, toolName=tool, toolArgs=json.dumps(args))
+            if expected:
+                self.assertIn(f"convergence check] Completed {expected}", note["additionalContext"])
+            else:
+                self.assertIsNone(note)
+
+    def test_builder_child_and_background_verifier_do_not_advance_principal_guards(self):
+        edit = dict(toolName="edit", toolArgs={"path": "a"})
+        verify = dict(toolName="task", toolArgs={"agent_type": "clean-verifier"})
+        self.env["AGENT_OS_ROLE"] = "builder"
+        for data in (edit, verify):
+            self.assertIsNone(self.hook("post-tool", sessionId="s", **data))
+        del self.env["AGENT_OS_ROLE"]
+        for key in ("agentId", "agent_id"):
+            for data in (edit, verify):
+                self.assertIsNone(self.hook("post-tool", sessionId="s", **{key: "child"}, **data))
+        self.assertIsNone(self.hook("post-tool", sessionId="s", toolName="task",
+                                    toolArgs={**verify["toolArgs"], "mode": "background"}))
+        self.assertFalse(self.state.exists())
+        for i in range(1, 4):
+            note = self.hook("post-tool", sessionId="s", **verify)
+            if i < 3:
+                self.assertIsNone(note)
+            else:
+                self.assertIn("Completed 3", note["additionalContext"])
+
+    def test_fail_open_and_prune_only_stale_owned_state(self):
+        for raw in ("{", "[]", '{"sessionId":[]}', "null", ""):
+            self.assertIsNone(self.hook("pre-compact", raw=raw))
+        self.assertIsNone(self.hook("pre-compact", sessionId="../outside"))
+        self.assertFalse(self.state.exists())
+        self.state.mkdir()
+        old = ["session-old.json", "compacted-old.flag", "user.json"]
+        for name in old:
+            (self.state / name).touch()
+            os.utime(self.state / name, (0, 0))
+        self.env["AGENT_OS_STATE_DIR"] = str(self.home / "unused")
+        self.assertIsNone(self.hook("pre-compact", sessionId="new"))
+        self.assertEqual({p.name for p in self.state.iterdir()}, {"compacted-new.flag", "user.json"})
+        self.assertFalse((self.home / "unused").exists())
+
+
+class TestSessionDoctor(unittest.TestCase):
+    def test_baseline_separates_trace_evidence_from_current_settings(self):
+        with tempfile.TemporaryDirectory() as td:
+            cp = pathlib.Path(td)
+            (cp / "settings.json").write_text('{"toolSearch":true}')
+            trace = cp / "session-state/s/events.jsonl"
+            trace.parent.mkdir(parents=True)
+            data = [
+                {"surface": "responses", "loadedCount": 101, "deferredCount": 0, "toolSearchEnabled": False},
+                {"surface": "responses", "tools": [{"state": "loaded"}] * 100 + [{"deferred": True}]},
+                {"surface": "chat", "loaded": 100, "deferred": 0},
+            ]
+            trace.write_text("\n".join(json.dumps({"type": "session.tool_baseline", "data": d}) for d in data))
+            out = subprocess.check_output([sys.executable, BIN_DIR / "session_doctor.py", "--json", "--roots"],
+                                          env=dict(os.environ, COPILOT_HOME=str(cp)))
+            session, = json.loads(out)["sessions"]
+            self.assertEqual([(b["loaded"], b["deferred"]) for b in session["baselines"]], [(101, 0)])
+            self.assertEqual(session["findings"], ["101 tools loaded: toolSearch was off."])
+
+    def test_latest_peak_baseline_uses_its_own_surface_prefix(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "events.jsonl"
+            for surface, reason in (("chat", "chat surface loads tools eagerly"),
+                                    ("responses", "check model surface and deferred loading")):
+                rows = [{"surface": "responses", "loaded": 120, "toolSearch": False},
+                        {"surface": surface + ":capi:none:agent=", "loaded": 120, "deferred": 3},
+                        {"surface": "chat", "loaded": 101}, {}]
+                path.write_text("\n".join(json.dumps({"type": "session.tool_baseline", "data": row}) for row in rows))
+                session = session_doctor.scan_session(path, True)
+                self.assertEqual(session["baselines"], [dict(surface=surface, loaded=120, deferred=3, toolSearch=None)])
+                self.assertEqual(session["findings"], [f"120 tools loaded: {reason}."])
+
+    def test_global_hook_disable_overrides_complete_registration(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td)
+            (home / "hooks").mkdir()
+            hooks = {key: [dict(type="command", matcher=matcher, powershell=f"guardrails.py {action}",
+                                bash=f"guardrails.py {action}")] for key, (action, matcher) in guardrails.HOOKS.items()}
+            (home / "hooks/agent-os.json").write_text(json.dumps({"version": 1, "hooks": hooks}))
+            for disabled in (True, False):
+                (home / "settings.json").write_text(json.dumps({"disableAllHooks": disabled}))
+                result = session_doctor.settings_health(home)
+                self.assertEqual(result["hooks"], dict.fromkeys(hooks, not disabled))
+                self.assertEqual(any("disabled by disableAllHooks" in f for f in result["findings"]), disabled)
+
+    def test_trace_report_and_instruction_scope_in_both_formats(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td)
+            cp, root = home / "redirect", home / "work"
+            trace = cp / "session-state/recent/events.jsonl"
+            trace.parent.mkdir(parents=True)
+            (cp / "settings.json").write_text("{}")
+            for name in ("AGENTS.md", "CLAUDE.md", "child/AGENTS.md", "child/deeper/AGENTS.md",
+                         "node_modules/AGENTS.md", ".git/AGENTS.md", "child/CLAUDE.md"):
+                p = root / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"x" * 8193)
+            def event(kind, **fields):
+                return {"type": kind, "data": fields}
+            def call(name, args=None):
+                return event("tool.execution_start", toolName=name, arguments=args or {})
+            builder = call("task", {"agent_type": "deep-builder"})
+            edit = call("edit", {"path": "file.py"})
+            events = [event("session.tool_baseline", surface="chat", loaded=["tool"] * 101, deferred=[]),
+                      builder, event("session.compaction_complete", success=True), {**builder, "agentId": "child"},
+                      event("tool.execution_complete", toolName="edit"), {**edit, "agentId": "child"},
+                      *[edit] * 4, *[call("task", {"agent_type": "clean-verifier"})] * 3,
+                      call("manage_schedule", json.dumps({"action": "create", "interval": "15m"})),
+                      *[call("view")] * 92]
+            trace.write_text("\n".join(map(json.dumps, events)) + "\n{partial")
+            old = cp / "session-state/old/events.jsonl"
+            old.parent.mkdir()
+            shutil.copyfile(trace, old)
+            os.utime(old, (0, 0))
+            cmd = [sys.executable, BIN_DIR / "session_doctor.py", "--copilot-home", cp, "--roots", root]
+            before = {p: p.stat().st_mtime_ns for p in home.rglob("*")}
+            report = json.loads(subprocess.check_output([*cmd, "--json"]))
+            text = subprocess.check_output(cmd, text=True)
+            self.assertEqual(before, {p: p.stat().st_mtime_ns for p in home.rglob("*")})
+            session, = report["sessions"]
+            self.assertEqual(session["session"], "recent")
+            self.assertEqual((session["baselines"][0]["loaded"], session["baselines"][0]["deferred"]), (101, 0))
+            self.assertEqual((session["compactions"], session["post_compaction_main_calls"],
+                              session["post_compaction_builder_calls"]), (1, 100, 0))
+            self.assertEqual((session["verifier_dispatches"], session["main_edits"], session["short_schedules"]),
+                             (3, {"file.py": 4}, 1))
+            self.assertEqual({pathlib.Path(x["path"]).relative_to(root).as_posix() for x in report["oversized_instructions"]},
+                             {"AGENTS.md", "CLAUDE.md", "child/AGENTS.md", "child/CLAUDE.md"})
+            for phrase in ("toolSearch: missing", "footer.showSchedules: missing", "Session hooks incomplete",
+                           "chat surface", "Post-compaction Main sprawl", "ping-pong", "Same-file churn",
+                           "short-interval manage_schedule", "Oversized instructions", "malformed trace"):
+                self.assertIn(phrase, text)
+                self.assertIn(phrase, json.dumps(report))
+            with trace.open("a") as f:
+                f.write("\n" + json.dumps(builder))
+            after = json.loads(subprocess.check_output([*cmd, "--json", "--max-agents-md-kb", "9", "--days", "1"]))
+            self.assertEqual(after["oversized_instructions"], [])
+            self.assertNotIn("Main sprawl", str(after))
 
 
 class TestVerifyHtml(unittest.TestCase):
@@ -693,6 +1020,69 @@ class TestCockpitAndContinuationGate(unittest.TestCase):
 
 
 class TestPresetsAndInstructionSync(unittest.TestCase):
+    def test_sparse_routing_fills_only_independent_controls_and_stays_custom(self):
+        presets = set_models.discover_presets()
+        _, balanced = set_models.load_preset("balanced", presets)
+        agents = {"general-purpose": {"model": "gpt-6.2-astra", "effortLevel": "xhigh"},
+                  "editorial-designer": {"effortLevel": "xhigh"}}
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "settings.json"
+            path.write_text(json.dumps({"subagents": {"agents": agents, "maxDepth": 2},
+                                        "toolSearch": False, "footer": {"showYolo": False}}))
+            self.assertEqual(set_models.apply_preset(path, balanced), (True, []))
+            self.assertEqual(json.loads(path.read_text()), {
+                "subagents": {"agents": agents, "maxDepth": 2}, "toolSearch": False, "contextManagementTools": True,
+                "footer": dict(showYolo=False, showModelEffort=True, showContextWindow=True, showSchedules=True)})
+            self.assertEqual(set_models.apply_preset(path, balanced, adopt_legacy=True), (False, []))
+            self.assertEqual(set_models.detect_status(path, presets)["active_preset"], "custom")
+
+    def test_harness_defaults_fill_without_changing_explicit_controls_or_routing_identity(self):
+        presets = set_models.discover_presets()
+        _, balanced = set_models.load_preset("balanced", presets)
+        footer = dict.fromkeys(("showModelEffort", "showContextWindow", "showYolo", "showSchedules"), True)
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "settings.json"
+            for mode in ({}, {"sync_existing": True}, {"adopt_legacy": True}):
+                old = (LEGACY / "default.json").read_bytes()
+                if mode:
+                    path.write_bytes(old)
+                set_models.apply_preset(path, balanced, **mode)
+                status = set_models.detect_status(path, presets)
+                self.assertEqual(status["active_preset"], "balanced")
+                self.assertEqual(status["harness_controls"], dict(toolSearch=True, contextManagementTools=True,
+                                                                  footer=footer, maxDepth=1))
+                data = json.loads(old) if mode else {}
+                data.update(toolSearch=False, contextManagementTools=False, footer=dict.fromkeys(footer, False))
+                data.setdefault("subagents", {})["maxDepth"] = 2
+                path.write_text(json.dumps(data))
+                set_models.apply_preset(path, balanced, **mode)
+                self.assertEqual(set_models.detect_status(path, presets)["harness_controls"],
+                                 dict(toolSearch=False, contextManagementTools=False,
+                                      maxDepth=2, footer=dict.fromkeys(footer, False)))
+                path.unlink()
+            _, forward = set_models.load_preset("gemini-forward", presets)
+            for key in ("toolSearch", "contextManagementTools"):
+                forward.pop(key)
+            forward["footer"] = {"showModelEffort": True}
+            del forward["subagents"]["maxDepth"]
+            path.write_text(json.dumps(forward))  # v2.3 is current routing, never a v2.2 adoption candidate.
+            set_models.apply_preset(path, balanced, adopt_legacy=True)
+            status = set_models.detect_status(path, presets)
+            self.assertEqual(status["active_preset"], "gemini-forward")
+            self.assertEqual(status["harness_controls"]["maxDepth"], 1)
+
+            old = json.loads((LEGACY / "default.json").read_bytes())
+            old.update(toolSearch=False, contextManagementTools=False)
+            old["footer"].update(showYolo=False, showContextWindow=False, showSchedules=False)
+            old["subagents"]["maxDepth"] = 2
+            path.write_text(json.dumps(old))
+            self.assertTrue(set_models.detect_status(path, presets)["is_legacy_default"])
+            set_models.apply_preset(path, balanced, adopt_legacy=True)
+            adopted = set_models.detect_status(path, presets)
+            self.assertEqual(adopted["active_preset"], "balanced")
+            self.assertEqual(adopted["harness_controls"], dict(toolSearch=False, contextManagementTools=False,
+                                                              footer=old["footer"], maxDepth=2))
+
     def test_top_level_routing_and_bom_json_readers(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = pathlib.Path(td)
@@ -791,7 +1181,11 @@ class TestPresetsAndInstructionSync(unittest.TestCase):
                 for role in ("general-purpose", "editorial-designer"):
                     expected["subagents"]["agents"][role].update(model="gemini-4-neon", effortLevel="high")
                 actual = json.loads(presets[name].read_text())
+                expected["subagents"]["maxDepth"] = 1
+                expected["footer"].update(showYolo=True, showContextWindow=True, showSchedules=True)
                 self.assertEqual(actual["subagents"], expected["subagents"])
+                for key in ("toolSearch", "contextManagementTools"):
+                    self.assertIs(actual[key], True)
                 for key in ("effortLevel", "contextTier", "footer", "principalModel"):
                     self.assertEqual(actual[key], expected[key])
                 for role, cfg in expected["subagents"]["agents"].items():
@@ -943,6 +1337,66 @@ class TestPresetsAndInstructionSync(unittest.TestCase):
 
 
 class TestCleanInstall(unittest.TestCase):
+    def test_documented_install_and_update_stop_before_stale_installer(self):
+        guide = (REPO_ROOT / "START-HERE.html").read_text(encoding="utf-8")
+        shells = [("i-linux", [bash_for_tests(), "-c"],
+                   'git() { "$TEST_PY" "$GIT_STUB" "$@"; }; python3() { "$TEST_PY" "$@"; }')]
+        if os.name == "nt":
+            shells.extend(("i-win", [host, "-NoProfile", "-Command"],
+                           'function git { & $env:TEST_PY $env:GIT_STUB @args }; function python { & $env:TEST_PY @args }')
+                          for host in filter(None, [shutil.which("powershell"), shutil.which("pwsh")]))
+        with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td) / "test home"
+            checkout = home / "dual-plane-agent-os"
+            checkout.mkdir(parents=True)
+            (checkout / "install.py").write_text("import sys\nassert sys.argv[1:] == ['--adopt-legacy']\nprint('INSTALLED')\n")
+            stub = home / "git_stub.py"
+            stub.write_text("""import os, sys
+from pathlib import Path
+args = sys.argv[1:]
+repo = Path(__file__).parent / 'dual-plane-agent-os'
+if args[0] == 'clone':
+    assert args[1].endswith('/dual-plane-agent-os.git') and Path(args[2]) == repo
+    action = 'clone'
+else:
+    assert args[0] == '-C' and Path(args[1]) == repo
+    action = args[2]
+    assert args[2:] in (['status', '--porcelain', '--untracked-files=all'], ['pull', '--ff-only'])
+print('CALLED:' + action, file=sys.stderr)
+if action == 'status' and os.environ['SCENARIO'] == 'dirty':
+    print('?? local file')
+sys.exit(1 if action == os.environ['SCENARIO'] else 0)
+""")
+            env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), GIT_STUB=stub.as_posix(),
+                       TEST_PY=pathlib.Path(sys.executable).as_posix(), GIT_ALLOW_PROTOCOL="")
+            for panel, cmd, setup in shells:
+                body = guide.split(f'id="{panel}">', 1)[1].split("</div>", 1)[0]
+                fresh, update = map(unescape, re.findall(r"<pre><code>(.*?)</code></pre>", body, re.S))
+                for block, scenario, calls, success in (
+                    (fresh, "ok", ["clone"], True), (fresh, "clone", ["clone"], False),
+                    (update, "dirty", ["status"], False), (update, "status", ["status"], False),
+                    (update, "pull", ["status", "pull"], False), (update, "ok", ["status", "pull"], True),
+                ):
+                    with self.subTest(shell=cmd[0], scenario=scenario, calls=calls):
+                        proc = subprocess.run([*cmd, setup + "\n" + block], cwd=home, env={**env, "SCENARIO": scenario},
+                                              text=True, capture_output=True)
+                        self.assertEqual(re.findall(r"^CALLED:(\w+)", proc.stderr, re.M), calls, proc.stderr)
+                        self.assertEqual(proc.stdout.splitlines(), ["INSTALLED"] if success else [], proc.stderr)
+                        self.assertEqual(proc.returncode == 0, success, proc.stderr)
+
+    def test_contract_retains_escalation_and_surface_claim_is_qualified(self):
+        for path in ("core/AGENTS.md", "core/copilot-instructions-snippet.md"):
+            contract = (REPO_ROOT / path).read_text(encoding="utf-8")
+            for wording in ("Pass 2 checks closure and new High regressions only; escalate unresolved defects).",
+                            "Pass 2 is final closure of named defects", "escalate unresolved disagreements to the human",
+                            "5-second handoff", 'chief -i "Read <spec> and ..."'):
+                self.assertIn(wording, contract, path)
+        for path in ("README.md", "START-HERE.html"):
+            doc = (REPO_ROOT / path).read_text(encoding="utf-8")
+            self.assertIn("defers unused MCP tool schemas on responses-surface models (substantially lowering "
+                          "Turn-0 tool-definition tokens), while chat-surface models cleanly fall back without losing tools", doc)
+            self.assertNotIn("80%", doc)
+
     def native_install(self, home, *flags, redirect=None, models=None, shell=None):
         # Never use the caller's profile, settings or shell startup files.
         cp = redirect or home / ".copilot"
@@ -951,7 +1405,7 @@ class TestCleanInstall(unittest.TestCase):
         if os.name == "nt":
             shell = shell or shutil.which("pwsh") or shutil.which("powershell")
             ps_flags = {"--with-optional": "-WithOptional", "--prune-optional": "-PruneOptional",
-                        "--sync-models": "-SyncModels"}
+                        "--sync-models": "-SyncModels", "--no-hooks": "-NoHooks", "--prune-hooks": "-PruneHooks"}
             cmd = [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", REPO_ROOT / "install.ps1",
                    "-TargetHome", home, "-PythonExe", sys.executable, "-SkipProfile", *(ps_flags[f] for f in flags)]
         else:
@@ -970,6 +1424,56 @@ class TestCleanInstall(unittest.TestCase):
             **{core / name: OPTIONAL / name for name in (
                 "bin/cockpit.py", "bin/spawn_worker.py", "hooks/continuation_gate.py", "hooks/hooks.example.json")},
         }
+
+    def test_hook_registration_round_trip_and_exact_ownership(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td) / "operator's home"
+            cp = home / "redirected copilot"
+            home.mkdir()
+            path = cp / "hooks/agent-os.json"
+            self.native_install(home, "--no-hooks", redirect=cp)
+            self.assertFalse(path.exists())
+            self.assertTrue((home / ".agent-os/core/hooks/guardrails.py").is_file())
+            self.native_install(home, redirect=cp)
+            self.assertFalse((home / ".copilot").exists())
+            original = path.read_bytes()
+            manifest = json.loads(original)
+            self.assertEqual(set(manifest), {"version", "hooks"})
+            self.assertEqual(manifest["version"], 1)
+            events = {"preCompact": ("pre-compact", None), "userPromptSubmitted": ("user-prompt", None),
+                      "preToolUse": ("pre-tool", "manage_schedule"), "postToolUse": ("post-tool", "edit|apply_patch|task")}
+            self.assertEqual(set(manifest["hooks"]), set(events))
+            for name, (action, matcher) in events.items():
+                entry, = manifest["hooks"][name]
+                self.assertEqual((entry["type"], entry["timeoutSec"], entry.get("matcher")), ("command", 5, matcher))
+                self.assertEqual(shlex.split(entry["bash"]), [pathlib.Path(sys.executable).absolute().as_posix(), "-B",
+                                 (home / ".agent-os/core/hooks/guardrails.py").resolve().as_posix(), action])
+            tool, = manifest["hooks"]["preToolUse"]
+            env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), COPILOT_HOME=str(cp))
+            payload = json.dumps(dict(toolName="manage_schedule", toolArgs='{"action":"create","interval":"5m"}'))
+            commands = [[bash_for_tests(), "-c", tool["bash"]]]
+            if os.name == "nt":
+                commands += [[shell, "-NoProfile", "-Command", tool["powershell"]]
+                             for shell in filter(None, [shutil.which("powershell"), shutil.which("pwsh")])]
+            for cmd in commands:
+                proc = subprocess.run(cmd, input=payload, env=env, text=True, capture_output=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(json.loads(proc.stdout)["permissionDecision"], "ask", cmd[0])
+
+            self.assertIn("--prune-hooks", self.native_install(home, "--no-hooks", redirect=cp))
+            self.assertEqual(original, path.read_bytes())
+            manifest["hooks"]["preToolUse"][0]["timeoutSec"] = 4  # Still points at guardrails.py; no longer ours.
+            edited = json.dumps(manifest).encode()
+            path.write_bytes(edited)
+            for flags in ([], ["--prune-hooks"]):
+                self.native_install(home, *flags, redirect=cp)
+                self.assertEqual(edited, path.read_bytes())
+            path.write_bytes(original)
+            self.native_install(home, "--prune-hooks", redirect=cp)
+            self.assertFalse(path.exists())
+            path.write_bytes(original)  # Identical user-authored file, but no install receipt.
+            self.native_install(home, "--prune-hooks", redirect=cp)
+            self.assertEqual(path.read_bytes(), original)
 
     def test_preinstall_classification_gates_legacy_adoption(self) -> None:
         sparse = {"subagents": {"agents": {
@@ -998,7 +1502,9 @@ class TestCleanInstall(unittest.TestCase):
                 after = json.loads(subprocess.check_output(read))
                 self.assertEqual(after["active_preset"], "balanced" if should_adopt else "custom")
                 if label == "sparse-custom":
-                    self.assertEqual(json.loads(settings.read_text()), initial)
+                    self.assertEqual(json.loads(settings.read_text())["subagents"]["agents"], sparse["subagents"]["agents"])
+                    self.assertEqual(after["harness_controls"], dict(toolSearch=True, contextManagementTools=True, maxDepth=1,
+                                     footer=dict.fromkeys(("showModelEffort", "showContextWindow", "showYolo", "showSchedules"), True)))
                 elif label == "legacy-with-inherit":
                     self.assertEqual(json.loads(settings.read_text())["subagents"]["agents"]["deep-builder"]["model"], "inherit")
         for filename in ("README.md", "START-HERE.html"):
@@ -1040,6 +1546,32 @@ class TestCleanInstall(unittest.TestCase):
             reject([], [root / "optional/bin/cockpit.py"])  # ordinary refresh of an installed add-on
 
     @unittest.skipUnless(os.name == "nt", "Windows installer hosts")
+    def test_apostrophe_in_installed_profile_on_both_powershell_hosts(self):
+        for shell in filter(None, [shutil.which("powershell"), shutil.which("pwsh")]):
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as td:
+                home = pathlib.Path(td) / "O'Brien"
+                home.mkdir()
+                env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), COPILOT_HOME=str(home / ".copilot"),
+                           INSTALL=str(REPO_ROOT / "install.ps1"), AGENT_OS_PYTHON=sys.executable)
+                # Windows known folders can ignore USERPROFILE. Redirect only the secondary profile root too.
+                script = r"""
+$ErrorActionPreference = 'Stop'
+$PROFILE = "$env:USERPROFILE\test-profile.ps1"
+function Join-Path($Path, $ChildPath) {
+  if ($Path -eq [Environment]::GetFolderPath('MyDocuments')) { $Path = "$env:USERPROFILE\Documents" }
+  & (Get-Command Join-Path -CommandType Cmdlet) -Path $Path -ChildPath $ChildPath
+}
+& $env:INSTALL -TargetHome $env:USERPROFILE | Out-Null
+. $PROFILE
+(Get-Command eng -CommandType Function).Name
+"""
+                proc = subprocess.run([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+                                      env=env, text=True, capture_output=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("O''Brien", (home / "test-profile.ps1").read_text(encoding="utf-8-sig"))
+                self.assertEqual(proc.stdout.strip(), "eng")
+
+    @unittest.skipUnless(os.name == "nt", "Windows installer hosts")
     def test_tilde_copilot_home_on_both_powershell_hosts(self) -> None:
         for shell in filter(None, [shutil.which("powershell"), shutil.which("pwsh")]):
             with self.subTest(shell=shell), tempfile.TemporaryDirectory() as td:
@@ -1079,7 +1611,7 @@ class TestCleanInstall(unittest.TestCase):
                 self.assertTrue((cp / target).is_file(), target)
             self.assertTrue((cp / "copilot-instructions.md").read_text(encoding="utf-8").startswith(sync_instructions.START_MARKER))
             self.assertEqual(set_models.detect_status(cp / "settings.json", set_models.discover_presets([core]))["active_preset"], "balanced")
-            for pattern in ("verifiers/*.py", "contracts/*.json", "launchers/*", "bin/*.py", "models.*.json",
+            for pattern in ("verifiers/*.py", "contracts/*.json", "launchers/*", "bin/*.py", "hooks/*.py", "models.*.json",
                             "AGENTS.md", "copilot-instructions-snippet.md"):
                 for src in (REPO_ROOT / "core").glob(pattern):
                     self.assertEqual((core / src.relative_to(REPO_ROOT / "core")).read_bytes(), src.read_bytes())
@@ -1163,6 +1695,9 @@ class TestCleanInstall(unittest.TestCase):
             cmd = [sys.executable, REPO_ROOT / "install.py", "--target-home", home, "--skip-tests"]
             dry = subprocess.check_output([*cmd, "--dry-run", "--with-optional"], text=True)
             self.assertIn("WithOptional" if os.name == "nt" else "--with-optional", dry)
+            for flag, ps_flag in (("--no-hooks", "-NoHooks"), ("--prune-hooks", "-PruneHooks")):
+                dry = subprocess.check_output([*cmd, "--dry-run", flag], text=True)
+                self.assertIn(ps_flag if os.name == "nt" else flag, dry)
             self.assertFalse(home.exists())
             env = dict(os.environ, COPILOT_HOME=str(pathlib.Path(td) / "unused"))
             subprocess.run(cmd, env=env, check=True, capture_output=True)
@@ -1204,6 +1739,11 @@ bash "$1" --skip-profile
 test -f "$COPILOT_HOME/settings.json"
 test ! -e "$HOME/.copilot"
 source "$HOME/.agent-os/core/launchers/launchers.sh"
+agent-os-doctor --roots "$PWD" --json
+bash "$1" --skip-profile --prune-hooks
+test ! -e "$COPILOT_HOME/hooks/agent-os.json"
+bash "$1" --skip-profile --no-hooks
+test ! -e "$COPILOT_HOME/hooks/agent-os.json"
 export COPILOT_HOME="$PWD/empty"
 _agent_os_run_cli() { echo "$*"; }
 eng; agent-os-preset list; cockpit"""
@@ -1212,6 +1752,7 @@ eng; agent-os-preset list; cockpit"""
             self.assertEqual(proc.returncode, 1)
             self.assertIn("--model gpt-6.2-astra --reasoning-effort xhigh --context long_context", proc.stdout, proc.stderr)
             self.assertIn("balanced (default)", proc.stdout)
+            self.assertIn('"preCompact": true', proc.stdout)
             self.assertIn("Cockpit is optional.", proc.stderr)
 
     def test_native_bash_rejects_bad_pack_before_writes(self) -> None:
@@ -1228,6 +1769,30 @@ eng; agent-os-preset list; cockpit"""
                 self.assertEqual(proc.returncode, 2, proc.stderr)
                 self.assertIn(message, proc.stderr)
                 self.assertEqual(list(root.iterdir()), [uname])
+
+    def test_eng_sets_child_role_and_restores_parent(self):
+        scripts = [([bash_for_tests(), "-c"], """
+source "$LAUNCHERS/launchers.sh"
+_agent_os_run_cli() { "$AGENT_OS_PYTHON" "$ROLE_PROBE"; }
+unset AGENT_OS_ROLE; eng; chief
+export AGENT_OS_ROLE=parent; eng; chief
+""")]
+        if os.name == "nt":
+            scripts.extend(([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"], r"""
+. "$env:LAUNCHERS/launchers.ps1"
+function _agent_os_run_cli { & $env:AGENT_OS_PYTHON $env:ROLE_PROBE }
+Remove-Item Env:\AGENT_OS_ROLE -ErrorAction SilentlyContinue; eng; chief
+$env:AGENT_OS_ROLE='parent'; eng; chief
+""") for shell in filter(None, [shutil.which("powershell"), shutil.which("pwsh")]))
+        with tempfile.TemporaryDirectory() as td:
+            probe = pathlib.Path(td) / "role.py"
+            probe.write_text("import os\nprint(os.environ.get('AGENT_OS_ROLE', 'unset'))\n")
+            env = dict(os.environ, ROLE_PROBE=probe.as_posix(), LAUNCHERS=(REPO_ROOT / "core/launchers").as_posix(),
+                       AGENT_OS_PYTHON=pathlib.Path(sys.executable).as_posix())
+            for cmd, script in scripts:
+                proc = subprocess.run([*cmd, script], env=env, text=True, capture_output=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.splitlines(), ["builder", "unset", "builder", "parent"], cmd[0])
 
     def test_shell_launchers_and_tmux_preserve_argument_boundaries(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1319,6 +1884,9 @@ AGENT_OS_HOME='runtime with spaces' bash "$1/packs/vm-ops/run_background.sh" --t
                     self.assertIn("Cockpit is optional.", lines[2])
                     self.assertEqual(lines[3], "cockpit exit: 1")
                     self.assertIn("balanced (default)", "\n".join(lines[4:]))
+                    report = json.loads(capture(shell, "agent-os-doctor --json --roots $env:USERPROFILE"))
+                    self.assertEqual(report["settings"]["findings"], [])
+                    self.assertEqual(report["sessions"], [])
 
             switch_out = capture(pwsh, "agent-os-preset gemini-forward")
             self.assertIn("gemini-forward", switch_out)

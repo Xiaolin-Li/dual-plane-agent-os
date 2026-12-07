@@ -69,7 +69,13 @@ function eng {
   if ($cfg.effort) { $cliArgs += @('--reasoning-effort', $cfg.effort) }
   if ($cfg.context) { $cliArgs += @('--context', $cfg.context) }
   $cliArgs += @('--yolo') + $args
-  _agent_os_run_cli -CliArgs $cliArgs
+  $previousRole = $env:AGENT_OS_ROLE
+  try {
+    $env:AGENT_OS_ROLE = 'builder'
+    _agent_os_run_cli -CliArgs $cliArgs
+  } finally {
+    $env:AGENT_OS_ROLE = $previousRole
+  }
 }
 
 # Inspect or switch Dual-Plane Agent OS model presets (updates ~/.copilot/settings.json cleanly)
@@ -83,6 +89,12 @@ function agent-os-preset {
   } else {
     & $py $script apply @args
   }
+}
+
+function agent-os-doctor {
+  $py = _agent_os_python
+  $script = Join-Path $env:USERPROFILE '.agent-os\core\bin\session_doctor.py'
+  & $py -B $script @args
 }
 
 # Unified Mission & Deliverable Cockpit (scans current directory by default)

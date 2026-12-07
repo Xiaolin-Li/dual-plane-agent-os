@@ -3,8 +3,12 @@
 
 import argparse
 import hashlib
+import json
+import os
+import shlex
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,7 +19,8 @@ ROOT_DOCS = ("AGENTS.md", "copilot-instructions-snippet.md")
 CORE_FILES = (
     "verifiers/check_artifact.py", "verifiers/verify_html.py", "verifiers/verify_pr_scope.py",
     "verifiers/watch_delta.py", "contracts/artifact-schemas.json", "bin/set_models.py",
-    "bin/sync_instructions.py", "launchers/launchers.sh", "launchers/launchers.ps1",
+    "bin/sync_instructions.py", "bin/session_doctor.py", "hooks/guardrails.py",
+    "launchers/launchers.sh", "launchers/launchers.ps1",
     "models.default.json", "models.gemini-forward.json", *ROOT_DOCS,
 )
 VM_FILES = ("README.md", "vm_preflight.sh", "run_background.sh")
@@ -49,6 +54,62 @@ def retire_presets(app: Path) -> None:
         if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() in hashes:
             target.unlink()
             print(f"  [removed retired preset] {target}")
+
+
+def atomic_write(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def register_hooks(app, cp, args):
+    path = cp / "hooks/agent-os.json"
+    if args.no_hooks and not args.prune_hooks:
+        if path.exists():
+            print(f"  [kept] Existing {path}; use --prune-hooks to remove a managed registration.")
+        return
+    # Keep proof of the exact installed bytes outside the CLI manifest. A lookalike
+    # command or a user-edited timeout is not permission to overwrite/delete a file.
+    key = hashlib.sha256(os.fsencode(os.path.normcase(str(cp.resolve())))).hexdigest()
+    stamp = app / "state" / f"hooks-{key}.sha256"
+    if path.is_symlink() or (path.exists() and not (
+            path.is_file() and stamp.is_file() and
+            stamp.read_bytes() == hashlib.sha256(path.read_bytes()).digest())):
+        print(f"  [kept] User-owned hook file: {path}")
+        return
+    if args.prune_hooks:
+        if path.exists():
+            path.unlink()
+            print(f"  [pruned] {path}")
+        stamp.unlink(missing_ok=True)
+        return
+
+    sys.path.insert(0, str(CORE / "hooks"))
+    from guardrails import HOOKS
+
+    python, script = Path(sys.executable).absolute(), (app / "core/hooks/guardrails.py").resolve()
+    def ps_quote(p):
+        return "'" + str(p).replace("'", "''") + "'"
+
+    hooks = {}
+    for event, (action, matcher) in HOOKS.items():
+        entry = {"type": "command", "timeoutSec": 5,
+                 "powershell": f"& {ps_quote(python)} -B {ps_quote(script)} {action}",
+                 "bash": shlex.join([python.as_posix(), "-B", script.as_posix(), action])}
+        if matcher:
+            entry["matcher"] = matcher
+        hooks[event] = [entry]
+    data = (json.dumps({"version": 1, "hooks": hooks}, indent=2) + "\n").encode()
+    if not path.exists() or path.read_bytes() != data:
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(path, data)
+        atomic_write(stamp, hashlib.sha256(data).digest())
+        print(f"  [ok] Registered session hooks -> {path}")
 
 
 def install(args):
@@ -86,6 +147,7 @@ def install(args):
         return
     for src, target in copies:
         copy(src, target)
+    register_hooks(app, cp, args)
     print(f"  [ok] Core -> {app / 'core'}; agents and skill -> {cp}")
     if args.prune_optional:
         for target in optional.values():
@@ -103,6 +165,8 @@ if __name__ == "__main__":
     parser.add_argument("--copilot-home", type=Path, required=True)
     parser.add_argument("--with-optional", action="store_true")
     parser.add_argument("--prune-optional", action="store_true")
+    parser.add_argument("--no-hooks", action="store_true")
+    parser.add_argument("--prune-hooks", action="store_true")
     parser.add_argument("--vm-ops", action="store_true")
     parser.add_argument("--retire-only", action="store_true", help="Clean shipped mirrors after settings merge.")
     install(parser.parse_args())
