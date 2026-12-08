@@ -11,7 +11,7 @@ import time
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
-from guardrails import HOOKS, edit_paths, short_create, tool_args
+from guardrails import HOOKS, classify_trace_event, edit_paths, short_create, tool_args
 
 
 def read_object(path, issues):
@@ -76,32 +76,97 @@ def baseline(data):
             "toolSearch": data.get("toolSearch", data.get("toolSearchEnabled"))}
 
 
-def scan_session(path, tool_search):
-    edits, issues = Counter(), []
-    peak = None
-    compactions = post_calls = builders = verifiers = schedules = malformed = 0
+def journal_rows(path, *, links_only=False):
     with path.open(encoding="utf-8-sig", errors="replace") as stream:
         for line in stream:
+            if links_only and "session.journal_link" not in line:
+                continue
+            try:
+                yield json.loads(line)
+            except ValueError:
+                yield None
+
+
+def _foreign_session(archive, expected_sid):
+    with archive.open(encoding="utf-8-sig", errors="replace") as stream:
+        for line in stream:
+            if "session.start" not in line and "session.journal_link" not in line:
+                continue
             try:
                 ev = json.loads(line)
             except ValueError:
-                ev = None
+                continue
+            if (isinstance(ev, dict) and ev.get("checkpoint") is not True
+                    and ev.get("type") in ("session.start", "session.journal_link")
+                    and isinstance(data := ev.get("data"), dict)):
+                sid = data.get("sessionId")
+                if isinstance(sid, str) and sid != expected_sid:
+                    return True
+    return False
+
+
+def journal_chain(path):
+    paths, seen, missing = [path], {path}, []
+    for _ in range(64):
+        for ev in journal_rows(paths[-1], links_only=True):
+            if (not isinstance(ev, dict) or ev.get("type") != "session.journal_link"
+                    or ev.get("checkpoint") is True or not isinstance(data := ev.get("data"), dict)):
+                continue
+            if "sessionId" in data and data["sessionId"] != path.parent.name:
+                continue
+            prev = data.get("previousFile")
+            if (isinstance(prev, str) and prev not in ("", ".", "..") and Path(prev).name == prev
+                    and not any(c in prev for c in "/\\:\x00")):
+                break
+        else:
+            break
+        archive = path.parent / prev
+        if archive in seen:
+            break
+        if archive.is_symlink() or not archive.is_file() or _foreign_session(archive, path.parent.name):
+            missing.append(prev)
+            break
+        paths.append(archive)
+        seen.add(archive)
+    return paths[::-1], missing
+
+
+def scan_session(path, tool_search):
+    edits, issues = Counter(), []
+    peak = None
+    peak_ctx = None
+    main_tool_calls = subagent_dispatches = 0
+    compactions = post_calls = builders = verifiers = schedules = malformed = 0
+    paths, missing = journal_chain(path)
+    for name in missing:
+        issues.append(f"Journal chain incomplete: missing predecessor {name}; totals cover available journal files only.")
+    for index, journal in enumerate(paths):
+        for ev in journal_rows(journal):
+            if index and isinstance(ev, dict) and ev.get("checkpoint") is True:
+                continue  # Its original is in a loaded predecessor. Keep copies in the oldest available file.
             if not isinstance(ev, dict) or not isinstance(ev.get("data"), dict):
                 malformed += 1
                 continue
             kind, data = ev.get("type"), ev["data"]
             if any(obj.get(k) for obj in (ev, data) for k in ("agentId", "agent_id")):
                 continue
-            if kind == "session.tool_baseline":
+            classified = classify_trace_event(ev)
+            if classified and classified[0] == "compacted":
+                compactions += 1
+            elif classified and classified[0] == "usage":
+                _, inp, lim = classified
+                pct = (inp / lim) * 100.0
+                if peak_ctx is None or pct >= peak_ctx[0]:
+                    peak_ctx = (pct, inp, lim)
+            elif kind == "session.tool_baseline":
                 row = baseline(data)
                 if (peak is None or peak["loaded"] is None
                         or (row["loaded"] is not None and row["loaded"] >= peak["loaded"])):
                     peak = row  # Latest sample breaks ties; keep its surface and counts together.
-            elif kind == "session.compaction_complete":
-                if data.get("success") is not False:
-                    compactions += 1
             elif kind == "tool.execution_start":  # Do not double count requests, results or subagent events.
                 name = str(data.get("toolName") or "").lower()
+                main_tool_calls += 1
+                subagent_dispatches += name in ("task", "agent")
                 args = tool_args(data.get("arguments"))
                 dispatch = (args.get("agent_type") or args.get("subagent_type")) if name in ("task", "agent") else None
                 verifiers += dispatch == "clean-verifier"
@@ -124,6 +189,10 @@ def scan_session(path, tool_search):
             else:
                 reason = "check model surface and deferred loading"
             issues.append(f"{peak['loaded']} tools loaded: {reason}.")
+    if peak_ctx is not None and peak_ctx[0] >= 75.0:
+        pct, inp, lim = peak_ctx
+        issues.append(f"Peak observed main request: {pct:.1f}% ({inp // 1000}K/{lim // 1000}K); "
+                      f"main-agent totals: {main_tool_calls} tool starts, {subagent_dispatches} dispatch attempts.")
     if post_calls >= 100 and not builders:
         issues.append(f"Post-compaction Main sprawl: {post_calls} calls, 0 deep-builder dispatches; review the handoff.")
     if verifiers >= 3:
@@ -136,6 +205,8 @@ def scan_session(path, tool_search):
     if malformed:
         issues.append(f"Skipped {malformed} malformed trace record(s).")
     return {"session": path.parent.name, "baselines": [peak] if peak is not None else [], "compactions": compactions,
+            "peak_context_pct": round(peak_ctx[0], 1) if peak_ctx else None,
+            "main_tool_calls": main_tool_calls, "subagent_dispatches": subagent_dispatches,
             "post_compaction_main_calls": post_calls, "post_compaction_builder_calls": builders,
             "verifier_dispatches": verifiers, "main_edits": edits, "short_schedules": schedules, "findings": issues}
 
@@ -173,7 +244,8 @@ def main(argv=None):
         except OSError as exc:
             issues.append(f"Unreadable instructions {path}: {exc}")
     if args.json:
-        print(json.dumps({"settings": health, "sessions": sessions, "oversized_instructions": oversized, "findings": issues}, indent=2))
+        print(json.dumps({"settings": health, "sessions": sessions, "oversized_instructions": oversized,
+                          "findings": issues}, indent=2, allow_nan=False))
     else:
         print(f"Session doctor | {home} | {len(sessions)} recent session(s), {args.days} days")
         notes = health["findings"] + [f"{s['session']}: {f}" for s in sessions for f in s["findings"]] + issues

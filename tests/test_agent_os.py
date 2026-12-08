@@ -3,13 +3,16 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stdout
 import copy
+import hashlib
 from html import unescape
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 import os
 import pathlib
+import random
 import re
 import shlex
 import shutil
@@ -17,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -287,7 +291,571 @@ class TestGuardrails(unittest.TestCase):
         self.assertFalse((self.home / "unused").exists())
 
 
+def usage_record(inp, lim=100_000, interaction="conversation-agent"):
+    return {"type": "session.usage_record",
+            "data": {"usage": {"interactionType": interaction, "inputTokens": inp, "maxPromptTokens": lim}}}
+
+
+def compaction(success=True, outcome="applied"):
+    return {"type": "session.compaction_complete", "data": {"success": success, "outcome": outcome}}
+
+
+CLEAR = {"type": "session.context_cleared", "data": {}}
+
+
+def record_bytes(event):
+    return json.dumps(event, ensure_ascii=False).encode("utf-8")
+
+
+class TestContextLifecycle(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        home = pathlib.Path(temp.name)
+        env = mock.patch.dict(os.environ, COPILOT_HOME=str(home))
+        env.start()
+        self.addCleanup(env.stop)
+        self.root = home / "state"
+        self.state_file = self.root / "session-s.json"
+        self.events = home / "session-state/s/events.jsonl"
+        self.events.parent.mkdir(parents=True)
+
+    def append(self, *rows):
+        with self.events.open("ab") as stream:
+            for row in rows:
+                stream.write(record_bytes(row) + b"\n")
+
+    def hook(self, event="user-prompt", **data):
+        return guardrails.handle(event, {"sessionId": "s", **data}, self.root)
+
+    def state(self):
+        return json.loads(self.state_file.read_bytes())
+
+    def assert_cursor(self, pos):
+        state = self.state()
+        self.assertEqual(state["context_seen_pos"], pos)
+        self.assertEqual(state["context_seen_fp"], guardrails.file_fingerprint(self.events, pos))
+
+    def test_clear_fences_stale_usage_and_resets_without_anchor(self):
+        self.append(usage_record(80_000), CLEAR)
+        self.assertIsNone(self.hook())
+        self.assertEqual(self.state()["context_stage"], 0)
+        self.assert_cursor(self.events.stat().st_size)
+        self.append(usage_record(80_000))
+        self.assertIn("context handoff]", self.hook()["additionalContext"])
+        self.append(compaction(), CLEAR)
+        self.assertIsNone(self.hook())  # Do not anchor across the clear.
+        self.assertEqual(self.state()["context_stage"], 0)
+        self.append(CLEAR, usage_record(61_000))
+        self.assertIn("context budget]", self.hook()["additionalContext"])
+        self.assert_cursor(self.events.stat().st_size)
+        self.hook("pre-compact")
+        self.append(CLEAR)
+        self.assertIsNone(self.hook())
+        self.assertEqual(self.state()["context_stage"], 0)
+        self.assertFalse((self.root / "compacted-s.flag").exists())
+
+    def test_intervening_low_between_prompts_rearms_only_newest_notice(self):
+        self.append(usage_record(75_000))
+        self.assertIn("context handoff]", self.hook()["additionalContext"])
+        self.append(usage_record(42_000), usage_record(62_000), usage_record(77_000))
+        self.assertEqual(self.hook()["additionalContext"], guardrails.context_notice(75, 77, 77_000, 100_000))
+        self.assertIsNone(self.hook())
+
+    def test_failed_attempt_consumes_only_its_flag(self):
+        self.append(usage_record(78_000))
+        self.hook()
+        flag = self.root / "compacted-s.flag"
+        for failed in (compaction(False), compaction(True, "aborted")):
+            with self.subTest(failed=failed):
+                initial = self.state()
+                self.hook("pre-compact")
+                pos = self.events.stat().st_size
+                self.assertEqual(json.loads(flag.read_bytes()), {"summary_count": None, "events_pos": pos,
+                                                                 "events_fp": guardrails.file_fingerprint(self.events, pos)})
+                self.append(failed)
+                self.assertIsNone(self.hook())
+                self.assertFalse(flag.exists())
+                self.assertEqual(self.state(), initial)
+                self.append(usage_record(78_000))
+                self.assertIsNone(self.hook())
+
+    def test_yaml_can_independently_prove_bump_after_failed_attempt(self):
+        yaml = self.events.with_name("workspace.yaml")
+        yaml.write_text("summary_count: 7\n")
+        self.append(usage_record(78_000))
+        self.hook()
+        self.hook("pre-compact")
+        self.append(compaction(False))
+        yaml.write_text("summary_count: 8\n")
+        self.assertEqual(self.hook(), {"additionalContext": guardrails.ANCHOR})
+        self.assertEqual(self.state()["context_stage"], 0)
+        self.assertFalse(self.state().get("pending_summary_bump"))
+        self.assertIsNone(self.hook())
+
+    def test_trace_anchor_then_delayed_yaml_preserves_rearmed_stage(self):
+        self.append(compaction())
+        self.assertEqual(self.hook(), {"additionalContext": guardrails.ANCHOR})
+        self.assertIsNone(self.hook())
+        self.assertTrue(self.state()["pending_summary_bump"])
+        self.append(usage_record(60_000))
+        self.assertIn("context budget]", self.hook()["additionalContext"])
+        yaml = self.events.with_name("workspace.yaml")
+        yaml.write_text("summary_count: 1\n")
+        self.assertIsNone(self.hook())
+        self.assertNotIn("pending_summary_bump", self.state())
+        self.assertEqual(self.state()["context_stage"], 60)
+        # With an established baseline, a trace-only anchor predicts the next count.
+        self.append(compaction(), usage_record(61_000))
+        self.assertTrue(self.hook()["additionalContext"].startswith(guardrails.ANCHOR + "\n[agent-os context budget]"))
+        self.assertEqual(self.state()["summary_count"], 2)
+        yaml.write_text("summary_count: 2\n")
+        self.assertIsNone(self.hook())
+        self.assertEqual(self.state()["context_stage"], 60)
+        self.assertNotIn("pending_summary_bump", self.state())
+
+    def test_trace_anchor_and_new_window_usage_before_first_prompt(self):
+        self.append(compaction(), usage_record(77_000))
+        self.assertEqual(self.hook()["additionalContext"],
+                         guardrails.ANCHOR + "\n" + guardrails.context_notice(75, 77, 77_000, 100_000))
+        self.assertEqual(self.state()["context_stage"], 75)
+        self.assert_cursor(self.events.stat().st_size)
+        self.append(compaction(), usage_record(42_000), usage_record(57_000))
+        self.assertEqual(self.hook(), {"additionalContext": guardrails.ANCHOR})
+        self.assertEqual(self.state()["context_stage"], 0)
+        self.assertIsNone(self.hook())
+
+    def test_flag_anchor_absorbs_only_one_delayed_trace_completion(self):
+        self.events.touch()
+        self.hook("pre-compact")
+        self.assertEqual(self.hook(), {"additionalContext": guardrails.ANCHOR})
+        self.assertTrue(self.state()["pending_trace_compaction"])
+        self.append(compaction(), usage_record(77_000))
+        self.assertEqual(self.hook()["additionalContext"], guardrails.context_notice(75, 77, 77_000, 100_000))
+        self.assertNotIn("pending_trace_compaction", self.state())
+        self.append(compaction())
+        self.assertEqual(self.hook(), {"additionalContext": guardrails.ANCHOR})
+
+    def test_late_completion_preserves_rearmed_stage_and_handles_missing_precompact_journal(self):
+        # Delayed completion after stage already re-armed must not reset stage back to 0.
+        self.events.touch()
+        self.hook("pre-compact")
+        self.assertEqual(self.hook(), {"additionalContext": guardrails.ANCHOR})
+        self.append(usage_record(77_000))
+        self.assertIn("context handoff]", self.hook()["additionalContext"])
+        self.append(compaction())
+        self.assertIsNone(self.hook())
+        self.assertEqual(self.state()["context_stage"], 75)
+        self.append(usage_record(78_000))
+        self.assertIsNone(self.hook())
+
+        # No journal at pre-compact: completion after consumption does not double-anchor.
+        self.events.unlink()
+        self.state_file.unlink()
+        self.hook("pre-compact")
+        self.assertEqual(self.hook(), {"additionalContext": guardrails.ANCHOR})
+        self.append(compaction())
+        self.assertIsNone(self.hook())
+
+        # No journal at pre-compact: journal appears with completion + 77% before flag is consumed.
+        self.events.unlink()
+        self.state_file.unlink()
+        self.hook("pre-compact")
+        self.append(compaction(), usage_record(77_000))
+        self.assertEqual(self.hook(), {"additionalContext": guardrails.ANCHOR})
+        self.assertIn("context handoff]", self.hook()["additionalContext"])
+        self.assertEqual(self.state()["context_stage"], 75)
+        self.assertIsNone(self.hook())
+
+    def test_flag_or_yaml_anchor_keeps_post_completion_sample(self):
+        yaml = self.events.with_name("workspace.yaml")
+        yaml.write_text("summary_count: 1\n")
+        self.events.touch()
+        self.hook()
+        for count, flag in ((2, True), (3, False)):
+            with self.subTest(flag=flag):
+                if flag:
+                    self.hook("pre-compact")
+                self.append(compaction(False), compaction())
+                end = self.events.stat().st_size
+                self.append(usage_record(77_000))
+                yaml.write_text(f"summary_count: {count}\n")
+                self.assertEqual(self.hook(), {"additionalContext": guardrails.ANCHOR})
+                self.assert_cursor(end)
+                self.assertFalse(self.state().get("pending_trace_compaction"))
+                self.assertEqual(self.hook()["additionalContext"], guardrails.context_notice(75, 77, 77_000, 100_000))
+                self.assertIsNone(self.hook())
+
+    def test_thresholds_fire_once_and_only_below_half_rearms(self):
+        for inp, notice in ((59_999, None), (60_000, "budget"), (73_000, None), (75_000, "handoff"),
+                            (90_000, None), (50_000, None), (78_000, None), (49_999, None),
+                            (60_000, "budget"), (75_000, "handoff")):
+            with self.subTest(inp=inp, notice=notice):
+                self.append(usage_record(inp))
+                result = self.hook()
+                if notice:
+                    self.assertIn(f"context {notice}] Last main request used ~{inp // 1000}% ({inp // 1000}K/100K)",
+                                  result["additionalContext"])
+                    self.assertIsNone(self.hook())
+                else:
+                    self.assertIsNone(result)
+
+    def test_jump_skips_budget_and_flag_anchor_fences_stale_usage(self):
+        self.append(usage_record(40_000))
+        self.assertIsNone(self.hook())
+        self.append(usage_record(78_000))
+        self.assertIn("context handoff]", self.hook()["additionalContext"])
+        self.append(usage_record(65_000))
+        self.assertIsNone(self.hook())  # No late 60% warning.
+        self.append(usage_record(78_000))
+        self.hook("pre-compact")
+        self.assertEqual(self.hook(), {"additionalContext": guardrails.ANCHOR})
+        self.assertEqual((self.state()["context_stage"], self.state()["context_seen_pos"]),
+                         (0, self.events.stat().st_size))
+        self.assertIsNone(self.hook())
+
+    def test_trace_fence_orders_usage_even_with_later_failed_compaction(self):
+        self.append(usage_record(78_000))
+        self.assertIn("context handoff]", self.hook()["additionalContext"])
+        failures = [compaction(False), compaction(None), compaction(1), compaction(True, "aborted"),
+                    compaction(True, "unknown"), {"type": "session.compaction_complete", "data": {}}]
+        self.append(*failures, usage_record(77_000))
+        self.assertIsNone(self.hook())
+        self.append(compaction(), *failures, usage_record(77_000))
+        self.assertIn("context handoff] Last main request used ~77%", self.hook()["additionalContext"])
+        self.append(usage_record(80_500), compaction(outcome=None), compaction(False))
+        applied_end = self.events.stat().st_size - len(record_bytes(compaction(False))) - 1
+        self.assertEqual(self.hook(), {"additionalContext": guardrails.ANCHOR})
+        self.assertEqual(self.state()["context_stage"], 0)
+        self.assert_cursor(applied_end)
+        self.assertIsNone(self.hook())
+
+    def test_newest_unknown_main_sample_blocks_older_usage(self):
+        missing = usage_record(20_000)
+        del missing["data"]["usage"]["maxPromptTokens"]
+        for unknown in (missing, usage_record(78_000, "100000"), usage_record(78_000, True),
+                        usage_record(78_000, 0), usage_record(-1)):
+            with self.subTest(unknown=unknown):
+                self.append(usage_record(78_000), unknown)
+                self.assertEqual(guardrails.classify_trace_event(unknown), ("usage_unknown", None, None))
+                self.assertIsNone(self.hook())
+                self.assertFalse(self.state_file.exists())
+        self.append(usage_record(78_000))
+        self.assertIn("context handoff]", self.hook()["additionalContext"])
+        self.append(compaction())
+        end = self.events.stat().st_size
+        self.append(usage_record(79_000), missing)
+        self.assertEqual(self.hook(), {"additionalContext": guardrails.ANCHOR})
+        self.assertEqual(self.state()["context_stage"], 0)
+        self.assert_cursor(end)
+        self.assertIsNone(self.hook())
+
+    def test_child_hooks_cannot_plant_or_consume_main_state(self):
+        self.append(usage_record(78_000))
+        for key in ("agentId", "agent_id"):
+            self.hook("pre-compact", **{key: "child"})
+            self.assertIsNone(self.hook(**{key: "child"}))
+        self.assertFalse(self.root.exists())
+        self.hook("pre-compact")
+        self.assertIsNone(self.hook(agent_id="child"))
+        self.assertEqual(self.hook(), {"additionalContext": guardrails.ANCHOR})
+
+    def test_ignores_non_main_and_malformed_trace_records(self):
+        missing = usage_record(99_000)
+        del missing["data"]["usage"]["interactionType"]
+        ignored = [None, [], {"type": "session.usage_record", "data": []},
+                   {"type": "session.usage_record", "data": {"usage": []}}, missing,
+                   usage_record(99_000, interaction="conversation-subagent"),
+                   usage_record(99_000, interaction="conversation-background")]
+        for row in (usage_record(99_000), compaction(), CLEAR):
+            for key in ("agentId", "agent_id"):
+                ignored.extend(({**row, key: "child"}, {**row, "data": {**row["data"], key: "child"}}))
+        self.append(usage_record(61_000), *ignored)
+        self.assertIn("context budget] Last main request used ~61%", self.hook()["additionalContext"])
+        for row in ignored:
+            self.assertIsNone(guardrails.classify_trace_event(row), row)
+
+    def test_lagging_yaml_catch_up_and_ordinary_prompt_mtime(self):
+        yaml = self.events.with_name("workspace.yaml")
+        yaml.write_text("summary_count: 5\n")
+        self.hook("pre-compact")
+        self.assertEqual(self.hook(), {"additionalContext": guardrails.ANCHOR})
+        self.append(usage_record(60_000))
+        self.assertIn("context budget]", self.hook()["additionalContext"])
+        expected = self.state()
+        self.assertTrue(expected.pop("pending_summary_bump"))
+        yaml.write_text("summary_count: 6\n")
+        self.assertIsNone(self.hook())
+        self.assertEqual(self.state(), expected)  # Only the pending key changed.
+        self.append(usage_record(61_000))
+        stamp = self.state_file.stat().st_mtime_ns - 5_000_000_000
+        os.utime(self.state_file, ns=(stamp, stamp))
+        mtime = self.state_file.stat().st_mtime_ns
+        for _ in range(2):
+            self.assertIsNone(self.hook())
+            self.assertEqual(self.state_file.stat().st_mtime_ns, mtime)
+        self.append(usage_record(78_000))
+        yaml.write_text("summary_count: 7\n")
+        self.assertEqual(self.hook(), {"additionalContext": guardrails.ANCHOR})
+        self.assertIsNone(self.hook())  # YAML-only anchor also fences the pending 78% sample.
+
+    def test_prompt_and_edit_share_session_state_under_contention(self):
+        self.append(usage_record(77_000))
+        start = threading.Barrier(2)
+        def run(event, **fields):
+            start.wait(timeout=5)
+            return self.hook(event, **fields)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            prompt = pool.submit(run, "user-prompt")
+            edit = pool.submit(run, "post-tool", toolName="edit", toolArgs={"path": "a"})
+            self.assertIn("context handoff]", prompt.result()["additionalContext"])
+            self.assertIsNone(edit.result())
+        self.assertEqual((self.state()["edits"], self.state()["context_stage"]), ({"a": 1}, 75))
+        self.assert_cursor(self.events.stat().st_size)
+
+    def test_builder_notices_and_absent_trace(self):
+        self.assertIsNone(self.hook())
+        self.assertFalse(self.root.exists())
+        self.assertIsNone(guardrails.scan_context_delta(self.events))
+        with mock.patch.dict(os.environ, AGENT_OS_ROLE="builder"):
+            for inp, expected in ((60, "prefer targeted reads/commands"), (76, "for a clean restart")):
+                self.append(usage_record(inp, 100))
+                note = self.hook()["additionalContext"]
+                self.assertIn(f"Last main request used ~{inp}% ({inp}/100)", note)
+                self.assertIn(expected, note)
+                self.assertNotRegex(note, r"#1|deep-builder|source-scout|chief -i")
+
+    def test_trace_shrink_rearms_budget_and_empty_replacement_resets_cursor(self):
+        self.append({"padding": "x" * 100}, usage_record(78_000))
+        self.assertIn("context handoff]", self.hook()["additionalContext"])
+        self.events.write_bytes(record_bytes(usage_record(60_000)))
+        self.assertIn("context budget]", self.hook()["additionalContext"])
+        self.events.write_bytes(b"")
+        self.assertIsNone(self.hook())
+        self.assertEqual(self.state(), {"context_stage": 0, "context_seen_pos": 0})
+
+    def test_equal_length_replacement_regrowth_and_legacy_cursor(self):
+        prefix = record_bytes({"pad": "x" * 256}) + b"\n"
+        def trace(inp):
+            row = usage_record(inp)
+            row["metadata"] = {"label": "k" * 256}
+            return prefix + record_bytes(row) + b"\n"
+        self.events.write_bytes(trace(78_000))
+        self.hook()
+        old_size = self.events.stat().st_size
+        replacement = self.events.with_suffix(".new")
+        replacement.write_bytes(trace(61_000))
+        replacement.replace(self.events)
+        self.assertEqual(self.events.stat().st_size, old_size)
+        self.assertIn("context budget]", self.hook()["additionalContext"])
+        self.assert_cursor(old_size)
+        self.events.write_bytes(trace(62_000) + b'{"regrown":true}\n')
+        self.assertIn("~62%", self.hook()["additionalContext"])
+        state = self.state()
+        del state["context_seen_fp"]
+        self.state_file.write_text(json.dumps(state))
+        self.assertIn("~62%", self.hook()["additionalContext"])
+        self.assert_cursor(old_size)
+
+    def test_other_session_prunes_only_inactive_state_and_flags(self):
+        old = time.time() - 8 * 86400
+        self.root.mkdir()
+        for sid in ("journal", "workspace", "inactive"):
+            directory = self.events.parent.parent / sid
+            directory.mkdir()
+            journal, yaml = directory / "events.jsonl", directory / "workspace.yaml"
+            for path in (journal, yaml, self.root / f"session-{sid}.json", self.root / f"compacted-{sid}.flag"):
+                path.touch()
+                os.utime(path, (old, old))
+            if sid != "inactive":
+                (journal if sid == "journal" else yaml).touch()
+        self.hook("pre-compact")
+        self.assertEqual({p.name for p in self.root.iterdir()},
+                         {"compacted-s.flag", "session-journal.json", "compacted-journal.flag",
+                          "session-workspace.json", "compacted-workspace.flag"})
+        guardrails.prune(self.root)  # No session home available.
+        self.assertEqual([p.name for p in self.root.iterdir()], ["compacted-s.flag"])
+
+    def test_multi_megabyte_output_does_not_hide_sample_or_combined_anchor(self):
+        burst = (record_bytes({"asset": "x" * 3_800_000}) + b"\r\n"
+                 + (record_bytes({"output": "x" * 8192}) + b"\n") * 192)
+        for inp, applied in ((78_000, False), (77_000, True)):
+            if applied:
+                self.append(compaction())
+            self.append(usage_record(inp))
+            end = self.events.stat().st_size
+            with self.events.open("ab") as stream:
+                stream.write(burst)
+            notice = guardrails.context_notice(75, inp / 1000, inp, 100_000)
+            self.assertEqual(self.hook()["additionalContext"], (guardrails.ANCHOR + "\n" if applied else "") + notice)
+            self.assert_cursor(end)
+            self.assertIsNone(self.hook())
+
+    def test_chunked_scan_matches_seeded_forward_oracle(self):
+        rng = random.Random(40219)
+        choices = [record_bytes(row) for row in (compaction(), CLEAR, compaction(False), usage_record(78_000),
+                   usage_record(49_999), usage_record(50_000), usage_record(None), {"tool": "月é" * 40})]
+        choices += [b"", b"\xff", b'{"type":"session.usage_record"']
+        for trial in range(120):
+            lines = [rng.choice(choices) + rng.choice((b"\r\n", b"\n")) for _ in range(rng.randint(1, 24))]
+            lines[-1] = lines[-1].rstrip(b"\r\n") if trial % 2 else lines[-1]
+            raw = b"".join(lines)
+            self.events.write_bytes(raw)
+            starts = [0]
+            for line in lines:
+                starts.append(starts[-1] + len(line))
+            floor = rng.choice(starts) if trial % 3 == 0 else 0
+            cap = rng.choice((len(raw), len(raw) - rng.choice(starts), rng.randint(0, len(raw))))
+            stop = max(floor, len(raw) - cap)
+            sample = sample_pos = window = window_pos = None
+            low_before = False
+            for start, line in zip(starts, lines):  # Chronological forward oracle, independent of chunk boundaries.
+                if start < stop:
+                    continue
+                try:
+                    record = guardrails.classify_trace_event(json.loads(line))
+                except ValueError:
+                    continue
+                if record is None or record[0] == "compaction_failed":
+                    continue
+                if record[0] in ("compacted", "cleared"):
+                    window, window_pos = record[0], start + len(line)
+                    sample = sample_pos = None
+                    low_before = False
+                else:
+                    if sample and sample[0] == "usage" and sample[1] * 2 < sample[2]:
+                        low_before = True
+                    sample, sample_pos = record, start + len(line)
+            for need in (False, True):
+                with self.subTest(trial=trial, need=need):
+                    delta = guardrails.scan_context_delta(self.events, floor, guardrails.file_fingerprint(self.events, floor),
+                                                          need, chunk_size=rng.choice((1, 7, 63, 512)), max_bytes=cap)
+                    early = sample is not None and (not need or low_before)
+                    self.assertEqual(delta, {"usage": sample, "usage_pos": sample_pos, "file_reset": False,
+                                             "window_reset": None if early else window,
+                                             "reset_pos": None if early else window_pos, "hysteresis_reset": need and low_before})
+
+    def test_scanner_cap_probe_and_no_record_reads_at_verified_floor(self):
+        line = record_bytes(usage_record(78_000))  # Valid final object, no LF.
+        for separator in (b"\n", b"x"):
+            raw = b"outside cap" + separator + line
+            path = mock.MagicMock()
+            path.stat.return_value.st_size = len(raw)
+            stream = mock.Mock(wraps=BytesIO(raw))
+            path.open.return_value.__enter__.return_value = stream
+            delta = guardrails.scan_context_delta(path, max_bytes=len(line))
+            self.assertEqual(stream.read.call_args_list, [mock.call(len(line)), mock.call(1)])
+            expected = (("usage", 78_000, 100_000), len(raw)) if separator == b"\n" else (None, None)
+            self.assertEqual((delta["usage"], delta["usage_pos"]), expected)
+            self.events.write_bytes(raw)
+            fp = guardrails.file_fingerprint(self.events, len(raw))
+            with mock.patch.object(guardrails, "_reverse_lines") as lines:
+                self.assertIsNone(guardrails.scan_context_delta(self.events, floor_pos=len(raw), floor_fp=fp)["usage"])
+                lines.assert_not_called()
+
+    def test_scanner_byte_offsets_across_asset_gap_and_broken_tail(self):
+        marker = record_bytes(compaction()) + b"\r\n"
+        usage = record_bytes({**usage_record(61_000), "label": "月é"}) + b"\r\n"
+        asset = record_bytes({"asset": "A" * (300 * 1024)}) + b"\r\n"
+        broken = b'{"type":"session.usage_record","label":"\xff"}\r\n{"type":"session.usage_record"'
+        self.events.write_bytes(marker + usage + asset + broken)
+        with mock.patch.object(json, "loads", wraps=json.loads) as loads:
+            delta = guardrails.scan_context_delta(self.events, need_reset_scan=True)
+            self.assertEqual(loads.call_count, 4)  # Two bad fragments, main usage, applied fence; not the asset.
+        self.assertEqual(delta, {"file_reset": False, "hysteresis_reset": False, "window_reset": "compacted", "reset_pos": len(marker),
+                                 "usage": ("usage", 61_000, 100_000), "usage_pos": len(marker + usage)})
+        self.assertIsNone(guardrails.scan_context_delta(self.events)["window_reset"])  # Usage-only scan stops early.
+
+
 class TestSessionDoctor(unittest.TestCase):
+    def test_peak_context_uses_one_main_sample_and_counts_session_starts(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "events.jsonl"
+            def start(name):
+                return {"type": "tool.execution_start", "data": {"toolName": name}}
+            rows = [usage_record(99_000, interaction="conversation-background"),
+                    usage_record(99_000, interaction="conversation-subagent"), usage_record(99_000, None),
+                    {**usage_record(99_000), "agent_id": "child"}, compaction(False), compaction(None),
+                    compaction(True, "aborted"), start("task"), {**start("agent"), "agentId": "child"},
+                    {"type": "tool.execution_complete", "data": {"toolName": "task"}}]
+            path.write_bytes(b"\n".join(map(record_bytes, rows)))
+            result = session_doctor.scan_session(path, True)
+            self.assertEqual((result["peak_context_pct"], result["compactions"], result["main_tool_calls"],
+                              result["subagent_dispatches"], result["findings"]), (None, 0, 1, 1, []))
+            with path.open("ab") as f:
+                for row in (usage_record(150_000, 200_000), compaction(), start("Agent"), start("view"),
+                            usage_record(75_000), usage_record(149_000, 200_000)):
+                    f.write(b"\n" + record_bytes(row))
+            result = session_doctor.scan_session(path, True)
+            self.assertEqual((result["peak_context_pct"], result["compactions"], result["main_tool_calls"],
+                              result["subagent_dispatches"], result["post_compaction_main_calls"]), (75.0, 1, 3, 2, 2))
+            self.assertEqual(result["findings"], ["Peak observed main request: 75.0% (75K/100K); "
+                                                  "main-agent totals: 3 tool starts, 2 dispatch attempts."])
+
+    def test_journal_chain_orders_archives_and_counts_replay_only_without_original(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "events.jsonl"
+            first, mid = path.with_name("first.jsonl"), path.with_name("mid.jsonl")
+            def link(prev):
+                return {"type": "session.journal_link", "data": {"previousFile": prev, "sessionId": path.parent.name}}
+            def write(p, *rows):
+                p.write_bytes(b"\n".join(map(record_bytes, rows)))
+            call = {"type": "tool.execution_start", "data": {"toolName": "task"}}
+            write(first, call, usage_record(78_000), compaction())
+            write(mid, link(first.name), {**call, "checkpoint": True}, {**compaction(), "checkpoint": True}, call)
+            write(path, link(mid.name), {**call, "checkpoint": True}, call, {**call, "agentId": "child"})
+            self.assertEqual(session_doctor.journal_chain(path), ([first, mid, path], []))
+            report = session_doctor.scan_session(path, True)
+            self.assertEqual((report["main_tool_calls"], report["post_compaction_main_calls"], report["compactions"]), (3, 2, 1))
+            self.assertIn("main-agent totals: 3 tool starts, 3 dispatch attempts.", report["findings"][0])
+            first.unlink()
+            self.assertEqual(session_doctor.journal_chain(path), ([mid, path], [first.name]))
+            report = session_doctor.scan_session(path, True)
+            self.assertEqual(report["findings"], ["Journal chain incomplete: missing predecessor first.jsonl; "
+                                                  "totals cover available journal files only."])
+            self.assertEqual((report["main_tool_calls"], report["compactions"]), (3, 1))
+
+    def test_journal_links_stay_in_session_and_stop_at_cycles_or_hop_limit(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            path, other = root / "events.jsonl", root / "archive"
+            def write(file, prev, **fields):
+                file.write_bytes(record_bytes({"type": "session.journal_link", "data": {"previousFile": prev, **fields}}))
+            other.touch()
+            for prev in ("..", ".", "../archive", r"..\archive", str(other), None, ""):
+                write(path, prev)
+                self.assertEqual(session_doctor.journal_chain(path), ([path], []))
+            write(path, other.name, sessionId="another-session")
+            self.assertEqual(session_doctor.journal_chain(path), ([path], []))
+            other.write_bytes(record_bytes({"type": "session.start", "data": {"sessionId": "another-session"}}))
+            write(path, other.name, sessionId=root.name)
+            self.assertEqual(session_doctor.journal_chain(path), ([path], [other.name]))
+            other.write_bytes(b"")
+            write(path, other.name)
+            with mock.patch.object(pathlib.Path, "is_symlink", return_value=True):
+                self.assertEqual(session_doctor.journal_chain(path), ([path], [other.name]))
+            write(other, path.name)
+            self.assertEqual(session_doctor.journal_chain(path), ([other, path], []))
+            files = [path] + [root / f"part-{i}" for i in range(66)]
+            for current, prev in zip(files, files[1:]):
+                write(current, prev.name)
+            self.assertEqual(session_doctor.journal_chain(path)[0], files[:65][::-1])
+
+    def test_nonfinite_usage_is_unknown_and_doctor_emits_strict_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            cp = pathlib.Path(td)
+            trace = cp / "session-state/s/events.jsonl"
+            trace.parent.mkdir(parents=True)
+            bad = [usage_record(10**310, 1), usage_record(10**307, 1), usage_record(10**307, 100_000),
+                   usage_record(10**310, 2 * 10**310), usage_record(1, 10**400)]
+            for row in bad:
+                self.assertEqual(guardrails.classify_trace_event(row), ("usage_unknown", None, None))
+            trace.write_bytes(b"\n".join(map(record_bytes, [usage_record(79_000), *bad])))
+            self.assertIsNone(guardrails.context_budget({}, trace))  # Latest unknown supersedes the older 79%.
+            out = subprocess.check_output([sys.executable, BIN_DIR / "session_doctor.py", "--copilot-home", cp, "--json", "--roots"])
+            report = json.loads(out, parse_constant=self.fail)
+            self.assertEqual(report["sessions"][0]["peak_context_pct"], 79.0)
+
     def test_baseline_separates_trace_evidence_from_current_settings(self):
         with tempfile.TemporaryDirectory() as td:
             cp = pathlib.Path(td)
@@ -1389,13 +1957,25 @@ sys.exit(1 if action == os.environ['SCENARIO'] else 0)
             contract = (REPO_ROOT / path).read_text(encoding="utf-8")
             for wording in ("Pass 2 checks closure and new High regressions only; escalate unresolved defects).",
                             "Pass 2 is final closure of named defects", "escalate unresolved disagreements to the human",
-                            "5-second handoff", 'chief -i "Read <spec> and ..."'):
+                            "5-second handoff", 'chief -i "Read <path> and ..."', "session_artifacts"):
                 self.assertIn(wording, contract, path)
         for path in ("README.md", "START-HERE.html"):
             doc = (REPO_ROOT / path).read_text(encoding="utf-8")
             self.assertIn("defers unused MCP tool schemas on responses-surface models (substantially lowering "
                           "Turn-0 tool-definition tokens), while chat-surface models cleanly fall back without losing tools", doc)
             self.assertNotIn("80%", doc)
+
+    def test_clear_requires_a_fresh_session_instruction(self):
+        for name in ("README.md", "START-HERE.html", "core/AGENTS.md", "core/copilot-instructions-snippet.md"):
+            with self.subTest(name=name):
+                doc = (REPO_ROOT / name).read_text(encoding="utf-8").replace("`", "")
+                doc = re.sub(r"</?code>", "", doc)
+                mentions = re.findall(r"/clear[^.;]*", doc)
+                self.assertTrue(mentions)
+                for mention in mentions:
+                    self.assertIn("ask the fresh session to read the handoff path", mention)
+                if name in ("README.md", "START-HERE.html"):
+                    self.assertIn("main-agent totals for tool starts and dispatch attempts", doc)
 
     def native_install(self, home, *flags, redirect=None, models=None, shell=None):
         # Never use the caller's profile, settings or shell startup files.

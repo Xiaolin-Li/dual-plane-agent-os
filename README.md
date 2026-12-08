@@ -1,4 +1,4 @@
-# Dual-Plane Agent OS · v2.5.0
+# Dual-Plane Agent OS · v2.5.1
 
 A lightweight, harness-native operating system for coding and engineering agents. Its [core operating contract](core/AGENTS.md) enforces whole-system invariant checks over symptom patching, single-brain ownership without parallel tool-less reasoning clones, and an end-user rendered-state gate for human-facing artifacts. Open [START-HERE.html](START-HERE.html) in a browser for the architecture diagram and interactive operator handbook.
 
@@ -21,7 +21,7 @@ Both presets enable `toolSearch`, `contextManagementTools`, footer indicators (m
 | `--with-optional` | `dual-plane-mission` (native `@github/copilot-sdk/extension` workflow), `cockpit.py`, `spawn_worker.py` and the continuation hook with its example configuration. |
 | `--pack vm-ops` (Linux) | VM preflight and background runner, plus `spawn_worker.py` only. |
 | `--prune-optional` | Remove the installed optional files. Pruning takes precedence; the VM background runner requires the spawner. |
-| Core session hooks | `guardrails.py` registers four narrow hooks under `$COPILOT_HOME/hooks/agent-os.json`: a one-time post-compaction anchor, approval for schedules of 15 minutes or less, a nudge every fourth Main edit to one file, and a nudge from the third verifier run. Ordinary turns stay silent. |
+| Core session hooks (`$COPILOT_HOME/hooks/agent-os.json`) | Guard A in `guardrails.py` uses the last observed main request to advise I/O isolation at 60% and a handoff at 75%, then re-anchors once after compaction. The other guards ask before schedules of 15 minutes or less, flag every fourth Main edit to one file and nudge from the third verifier run. Ordinary turns stay silent. |
 | `--no-hooks` / `--prune-hooks` | Skip registration (leave existing hooks alone) / remove only the unedited managed registration. PowerShell: `-NoHooks` / `-PruneHooks`. |
 
 Use the switches with `python install.py` or `bash install.sh`. With `install.ps1`, use `-WithOptional` or `-PruneOptional`. Ordinary reinstalls fill missing model fields and preserve explicit routing (including `inherit`).
@@ -41,13 +41,13 @@ All roles use `long_context`. `eng` follows `deep-builder` in `settings.json`; `
 
 `agent-os-preset list` shows the recipes; `agent-os-preset` shows active routing. Switch with `agent-os-preset balanced` or `agent-os-preset gemini-forward`. `wt-new <repo> <branch>` creates an isolated worktree. Installing the optional tools enables `cockpit`.
 
-**5-second handoff.** Check the footer context % or `get_context_remaining`. After compaction, or when changing tracks after a major milestone, put four fields in `SPINE.md` or the living spec: exact artifact/PR/revision, proved invariants, open human decisions, next authorized step. Give the user a command they can paste in a new terminal:
+**5-second handoff.** At 75% or when changing tracks, write a 1-page file on disk (`SPINE.md` or a fully qualified readable path): exact artifact/PR/revision, proved invariants, open human decisions, next authorized step. Give the user one short command, not the inline state:
 
 ```bash
 chief -i "Read SPINE.md and take the next authorized step."
 ```
 
-In the current terminal, `/clear` or `new_context` can start fresh from the same spec. Run `agent-os-doctor` for a read-only check of settings, recent traces and instruction size; use `--days 7 --roots . --json` for a scoped report.
+After compaction, re-read the living spec. After `/clear`, ask the fresh session to read the handoff path; before `new_context`, save private `checkpoint.md` via `session_artifacts`. `agent-os-doctor` checks settings, recent traces and instruction size; at a peak observed main request of 75% or higher it reports the sample alongside main-agent totals for tool starts and dispatch attempts. Use `--days 7 --roots . --json` for a scoped report.
 
 ## Plane-0 Checks
 

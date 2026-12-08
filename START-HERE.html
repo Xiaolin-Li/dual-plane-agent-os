@@ -135,7 +135,7 @@
 <body>
 <div class="wrap">
   <div class="topbar">
-    <div class="brand">Dual-Plane Agent OS · v2.5.0</div>
+    <div class="brand">Dual-Plane Agent OS · v2.5.1</div>
     <nav class="topnav" aria-label="Handbook navigation">
       <a href="#why">Why It Works</a>
       <a href="#architecture">Architecture</a>
@@ -294,7 +294,7 @@ fi</code></pre>
     </div>
     <p>Fresh installs and untouched <code>legacy (...)</code> presets adopt <code>balanced</code>; custom routing, including <code>inherit</code>, stays in place. Use <code>--sync-models</code> only to overwrite routing. Check the result with <code>agent-os-preset</code>.</p>
     <p>Both presets fill missing <code>toolSearch</code>, <code>contextManagementTools</code>, footer indicators (effort, context, permission mode and schedules), and <code>subagents.maxDepth: 1</code>. Tool search defers unused MCP tool schemas on responses-surface models (substantially lowering Turn-0 tool-definition tokens), while chat-surface models cleanly fall back without losing tools.</p>
-    <p><code>guardrails.py</code> stays silent on ordinary turns. It re-anchors once after compaction, asks before short recurring schedules, and flags repeated Main edits or verifier runs. Use <code>--no-hooks</code> to leave registration unchanged, or <code>--prune-hooks</code> to remove the unedited managed file. Run <code>agent-os-doctor</code> for a read-only settings, trace and instruction-size check.</p>
+    <p>Guard A in <code>guardrails.py</code> uses the last observed main request to advise I/O isolation at 60% and a handoff at 75%, then re-anchors once after compaction. Other guards ask before short recurring schedules and flag repeated Main edits or verifier runs. Use <code>--no-hooks</code> to leave registration unchanged, or <code>--prune-hooks</code> to remove the unedited managed file. <code>agent-os-doctor</code> checks settings, traces and instruction size; at a peak observed main request of 75% or higher it reports the sample alongside main-agent totals for tool starts and dispatch attempts.</p>
   </section>
 
   <section id="daily">
@@ -388,8 +388,8 @@ fi</code></pre>
       <div class="card b-p0">
         <div class="card-h">Option B: 5-second handoff</div>
         <ol>
-          <li>Check <code>get_context_remaining</code> or the footer context %. After compaction or when shifting tracks after a major milestone, record the exact artifact/PR/revision, proved invariants, open human decisions and next authorized step in <code>SPINE.md</code> or the living spec. Cancel obsolete timers.</li>
-          <li>Give the user this line to paste in a new terminal: <code>chief -i "Read SPINE.md and take the next authorized step."</code> Or use <code>/clear</code> / <code>new_context</code> and read the same spec.</li>
+          <li>At 75% or when shifting tracks, write a 1-page file on disk (<code>SPINE.md</code> or a fully qualified readable path): exact artifact/PR/revision, proved invariants, open human decisions and next authorized step. Cancel obsolete timers.</li>
+          <li>Give the user one short line: <code>chief -i "Read SPINE.md and take the next authorized step."</code> Keep state in the file. After compaction, re-read the living spec. After <code>/clear</code>, ask the fresh session to read the handoff path; before <code>new_context</code>, save private <code>checkpoint.md</code> via <code>session_artifacts</code>.</li>
         </ol>
       </div>
     </div>
