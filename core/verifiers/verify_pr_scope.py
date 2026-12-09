@@ -34,6 +34,21 @@ def _run_git(repo: pathlib.Path, args: list[str]) -> subprocess.CompletedProcess
     )
 
 
+def _added_lines(diff_text: str):
+    file = new_line = None
+    for line in diff_text.split("\n"):
+        if line.startswith("diff --git "):
+            file = new_line = None
+        elif new_line is None and line.startswith("+++ "):
+            file = line[4:].rstrip("\t")  # Keep Git's quoted path as an opaque identity.
+        elif file is not None and (hunk := re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)):
+            new_line = int(hunk[1])
+        elif new_line is not None and line.startswith(("+", " ")):
+            if line.startswith("+"):
+                yield file, new_line, line[1:]
+            new_line += 1
+
+
 def verify_pr_scope(
     repo: pathlib.Path,
     *,
@@ -104,14 +119,16 @@ def verify_pr_scope(
             f"Wide subsystem spread ({len(top_dirs)} top-level dirs: {', '.join(top_dirs)}). Check for bundled tasks."
         )
 
-    for line in diff_text.splitlines():
-        if not line.startswith("+") or line.startswith("+++"):
-            continue
+    reported = set()
+    for file, new_line, line in _added_lines(diff_text):
         for label, pat in SECRET_PATTERNS:
             if allow_personal_paths and label == "Personal Windows path":
                 continue
-            if pat.search(line):
-                errors.append(f"Potential leak ({label}) detected in added diff line.")
+            for match in pat.finditer(line):
+                key = (file, new_line, label, match.group())
+                if key not in reported:
+                    reported.add(key)
+                    errors.append(f"Potential leak ({label}) detected in added diff line.")
 
     if receipt_path is not None:
         if not receipt_path.exists():

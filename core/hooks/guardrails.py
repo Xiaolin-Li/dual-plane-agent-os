@@ -12,9 +12,10 @@ import sys
 import time
 
 ANCHOR = ("[agent-os post-compaction anchor] Before editing or starting another loop:\n"
-          "(1) re-read the active 1-page SPINE.md or living spec;\n"
-          "(2) isolate heavy read/search sweeps in source-scout and build/test loops in #2 deep-builder;\n"
-          '(3) when shifting tracks, write a 1-page handoff file on disk and give the user one short line: `chief -i "Read <path> and ..."`.')
+          "(1) re-read the active living spec or 1-page SPINE.md;\n"
+          "(2) isolate open-ended or bulk read/telemetry/log/search sweeps in source-scout and multi-file build/test loops in #2 deep-builder;\n"
+          "(3) when shifting tracks across terminals, write a 1-page spine outside git repos (repo/worktree, expected commit SHA, verified state and next step) "
+          "and give one short line: `chief -i 'Read <abs-path> and check HEAD before taking the next step.'`.")
 BRAKE = ("Short-interval recurring schedule (<=15m) replays full session context every tick. For PRs/CI/builds prefer "
          "event-driven polling (watch_delta.py, async shell, or PR watch tools), or approve if you explicitly want a recurring reminder.")
 HOOKS = {"preCompact": ("pre-compact", None), "userPromptSubmitted": ("user-prompt", None),
@@ -142,8 +143,30 @@ def _as_int(val):
 MAX_TOKENS = 10**9
 
 
-def classify_trace_event(ev):
+def positive_token_count(value):
+    n = _as_int(value)
+    return n if n is not None and 0 < n <= MAX_TOKENS else None
+
+
+def tool_token_count(ev):
+    data = ev.get("data") if isinstance(ev, dict) else None
+    usage = data.get("usage") if isinstance(data, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    val = _as_int(usage.get("toolTokenCount"))
+    if val is None or not (0 <= val <= MAX_TOKENS):
+        return None
+    bounds = [n for n in (positive_token_count(usage.get("inputTokens")),
+                          positive_token_count(usage.get("maxPromptTokens"))) if n is not None]
+    if bounds and val > min(bounds):
+        return None
+    return val
+
+
+def classify_trace_event(ev, *, include_checkpoint=False):
     if not isinstance(ev, dict) or not isinstance(data := ev.get("data"), dict):
+        return None
+    if ev.get("checkpoint") is True and not include_checkpoint:
         return None
     if any(obj.get("agentId") or obj.get("agent_id") for obj in (ev, data)):
         return None
@@ -157,8 +180,8 @@ def classify_trace_event(ev):
     elif ev.get("type") == "session.usage_record":
         usage = data.get("usage")
         if isinstance(usage, dict) and usage.get("interactionType") == "conversation-agent":
-            inp, lim = _as_int(usage.get("inputTokens")), _as_int(usage.get("maxPromptTokens"))
-            if inp is not None and 0 < inp <= MAX_TOKENS and lim is not None and 0 < lim <= MAX_TOKENS:
+            inp, lim = positive_token_count(usage.get("inputTokens")), positive_token_count(usage.get("maxPromptTokens"))
+            if inp is not None and lim is not None:
                 pct = (inp / lim) * 100.0
                 if math.isfinite(pct) and 0 < pct <= 1000.0:
                     return ("usage", inp, lim)
@@ -188,6 +211,7 @@ def file_fingerprint(path, pos):
 
 
 def set_cursor(state, events, pos):
+    state.pop("ignored_reset_fp", None)
     state["context_seen_pos"] = pos
     if pos > 0:
         state["context_seen_fp"] = file_fingerprint(events, pos)
@@ -195,14 +219,27 @@ def set_cursor(state, events, pos):
         state.pop("context_seen_fp", None)
 
 
-def _reverse_lines(stream, stop, end, chunk_size, deadline=None):
+SCAN_STAGES = (64 * 1024, 512 * 1024)
+MAX_SCAN_BYTES = 4 * 1024 * 1024
+MAX_SCAN_SEC = 1.5
+
+
+def _invalid_constant(value):
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
+def _reverse_lines(stream, base, stop, end, stages, deadline, delta):
     """Yield complete JSONL lines with exclusive file offsets, including LF when present."""
     line_end = end
+    only_eof = base == end
     carry = []  # Rightmost fragment first. Join once even for a multi-MB line.
+    chunk_size, next_size = stages
     while end > stop:
-        if deadline is not None and time.monotonic() > deadline:
+        if time.monotonic() >= deadline:
+            delta["scan_capped"] = not only_eof
             return
         start = max(stop, end - chunk_size)
+        chunk_size = next_size
         stream.seek(start)
         buf = stream.read(end - start)
         if len(buf) != end - start:
@@ -210,12 +247,19 @@ def _reverse_lines(stream, stop, end, chunk_size, deadline=None):
         end = start
         hi = len(buf)
         while (nl := buf.rfind(b"\n", 0, hi)) >= 0:
+            if delta["safe_eof"] is None:
+                delta["safe_eof"] = start + nl + 1
+            if time.monotonic() >= deadline:
+                delta["scan_capped"] = not only_eof
+                return
             if carry:
                 carry.append(buf[nl + 1:hi])
                 yield b"".join(reversed(carry)), line_end
                 carry.clear()
             elif nl + 1 < hi:
                 yield buf[nl + 1:hi], line_end
+            if only_eof:
+                return
             line_end, hi = start + nl + 1, nl
         if hi:
             carry.append(buf[:hi])
@@ -223,141 +267,137 @@ def _reverse_lines(stream, stop, end, chunk_size, deadline=None):
         if stop:
             stream.seek(stop - 1)
             if stream.read(1) != b"\n":
+                delta["scan_capped"] = stop > base
                 return  # The leftmost line was cut by the cursor or byte ceiling.
+        if delta["safe_eof"] is None:
+            delta["safe_eof"] = stop
         yield b"".join(reversed(carry)), line_end
-
-
-def _trace_records(lines, *, include_usage=True):
-    for line, line_end in lines:
-        if (b"session.compaction_complete" not in line and b"session.context_cleared" not in line
-                and not (include_usage and b"session.usage_record" in line)):
-            continue
-        try:
-            record = classify_trace_event(json.loads(line))
-        except ValueError:
-            continue
-        if record:
-            yield record, line_end
-
-
-@contextmanager
-def _journal_tail(path, floor_pos, floor_fp, max_bytes, chunk_size, max_seconds=None):
-    size = path.stat().st_size
-    reset = floor_pos > 0 and (size < floor_pos or floor_fp is None or file_fingerprint(path, floor_pos) != floor_fp)
-    base = 0 if reset else floor_pos
-    stop = max(0, base, size - max_bytes) if max_bytes is not None else max(0, base)
-    if stop >= size:
-        yield iter(()), reset, size
-        return
-    deadline = (time.monotonic() + max_seconds) if max_seconds is not None else None
-    with path.open("rb") as stream:
-        yield _reverse_lines(stream, stop, size, chunk_size, deadline=deadline), reset, size
-
-
-def _latest_window(lines, include_failed=False):
-    for (kind, _, _), pos in _trace_records(lines, include_usage=False):
-        if kind in ("compacted", "cleared") or (include_failed and kind == "compaction_failed"):
-            return kind, pos
-    return None, None
-
-
-CHUNK_SIZE = 512 * 1024
-MAX_SCAN_BYTES = None
-MAX_SCAN_SEC = 1.5
+    delta["scan_capped"] = stop > base
 
 
 def scan_context_delta(events_path, floor_pos=0, floor_fp=None, need_reset_scan=False,
-                       max_bytes=MAX_SCAN_BYTES, chunk_size=CHUNK_SIZE, *, reconcile_window=False):
+                       max_bytes=MAX_SCAN_BYTES, chunk_size=None, *, reconcile_window=False, include_failed=False):
     """Newest main sample and any intervening reset within one bounded journal snapshot."""
-    if chunk_size <= 0:
-        raise ValueError("chunk_size must be positive")
+    if chunk_size is not None and (_as_int(chunk_size) is None or chunk_size <= 0):
+        raise ValueError("chunk_size must be a positive int")
+    stages = SCAN_STAGES if chunk_size is None else (chunk_size, chunk_size)
     try:
-        with _journal_tail(events_path, floor_pos, floor_fp, max_bytes, chunk_size, MAX_SCAN_SEC) as (lines, reset, _):
-            delta = {"file_reset": reset, "window_reset": None, "reset_pos": None,
-                     "hysteresis_reset": False, "usage": None, "usage_pos": None}
-            for record, pos in _trace_records(lines):
+        size = events_path.stat().st_size
+        reset = floor_pos > 0 and (size < floor_pos or floor_fp is None
+                                   or file_fingerprint(events_path, floor_pos) != floor_fp)
+        base = 0 if reset else max(0, floor_pos)
+        stop = max(base, size - max_bytes) if max_bytes is not None else base
+        delta = {"file_reset": reset, "window_reset": None, "reset_pos": None, "hysteresis_reset": False,
+                 "usage": None, "usage_pos": None, "tool_tokens": None, "scan_capped": False,
+                 "safe_eof": None, "failed_pos": None}
+        if reconcile_window:
+            delta.update(compacted_count=0, cleared_pos=None, reset_start=None, cleared_start=None,
+                         failed_start=None, reset_content_end=None)
+        if not size:
+            delta["safe_eof"] = 0
+            return delta
+        deadline = time.monotonic() + MAX_SCAN_SEC
+        with events_path.open("rb") as stream:
+            if base == size:
+                # No new records. Only inspect the suffix to distinguish a complete
+                # object from a legacy partial cursor; never replay this record.
+                stop = max(0, size - max_bytes) if max_bytes is not None else 0
+            lines = _reverse_lines(stream, base, stop, size, stages, deadline, delta)
+            for line, pos in lines:
+                tail = pos == size and delta["safe_eof"] != size
+                if not tail and not any(tag in line for tag in
+                                        (b"session.usage_record", b"session.compaction_complete", b"session.context_cleared")):
+                    continue
+                try:
+                    ev = json.loads(line, parse_constant=_invalid_constant)
+                except (ValueError, RecursionError):
+                    if base == size:
+                        break
+                    continue
+                if tail and isinstance(ev, dict):
+                    delta["safe_eof"] = size
+                if base == size:
+                    break
+                record = classify_trace_event(ev)
+                if not record:
+                    continue
                 kind, inp, lim = record
+                rec_start = pos - len(line) - (0 if tail else 1)
+                rec_content_end = rec_start + len(line.rstrip(b"\r\n"))
+                if include_failed and kind == "compaction_failed" and delta["failed_pos"] is None:
+                    delta["failed_pos"] = pos
+                    if reconcile_window:
+                        delta["failed_start"] = rec_start
+                if reconcile_window:
+                    if kind == "compacted":
+                        delta["compacted_count"] += 1
+                    elif kind == "cleared" and delta["cleared_pos"] is None:
+                        delta["cleared_pos"] = pos
+                        delta["cleared_start"] = rec_start
+                if delta["window_reset"] is not None:
+                    if not reconcile_window and delta["failed_pos"] is not None:
+                        break
+                    continue  # Older records cannot supply usage for the new window.
                 if kind in ("compacted", "cleared"):
                     delta["window_reset"], delta["reset_pos"] = kind, pos
-                    break
+                    if reconcile_window:
+                        delta["reset_start"] = rec_start
+                        delta["reset_content_end"] = rec_content_end
+                    if not reconcile_window and (not include_failed or delta["failed_pos"] is not None):
+                        break
+                    continue
                 if kind not in ("usage", "usage_unknown"):
                     continue
                 if delta["usage"] is None:
                     delta["usage"], delta["usage_pos"] = record, pos
-                    if not need_reset_scan:
+                    delta["tool_tokens"] = tool_token_count(ev)
+                    if not (need_reset_scan or reconcile_window or include_failed):
                         break
-                elif kind == "usage" and (inp / lim) * 100.0 < 50.0:
+                elif need_reset_scan and kind == "usage" and inp * 2 < lim:
                     delta["hysteresis_reset"] = True
-                    break
-            # The budget decision can stop at usage. A prompt also needs to account for
-            # a completion before that sample. Resume the same iterator, never reread the tail.
-            if reconcile_window and delta["window_reset"] is None:
-                delta["window_reset"], delta["reset_pos"] = _latest_window(lines)
-            return delta
+                    if not (reconcile_window or include_failed):
+                        break
+        return delta
     except OSError:
         return None
 
 
-def completion_since(events, pos, fp, *, include_failed=False):
-    """Return the newest window boundary and its cursor, or the end of the scanned snapshot."""
-    with suppress(OSError), _journal_tail(events, pos or 0, fp, MAX_SCAN_BYTES, CHUNK_SIZE, MAX_SCAN_SEC) as (lines, _, size):
-        kind, end = _latest_window(lines, include_failed)
-        return kind, end if kind in ("compacted", "cleared") else size
-    return None, None
-
-
-def context_notice(stage, pct, inp, lim, is_builder=False):
+def context_notice(stage, pct, inp, lim, is_builder=False, tool_tokens=None):
     tokens = "/".join(f"{n // 1000}K" if n >= 1000 else str(n) for n in (inp, lim))
-    sample = f"Last main request used ~{pct:.0f}% ({tokens})"
+    sample = f"Last observed Main request used ~{pct:.0f}% ({tokens})"
+    profile_note = ""
+    if tool_tokens is not None and lim > 0 and tool_tokens / lim >= 0.30:
+        profile_note = (f" Tool definitions alone use ~{100 * tool_tokens / lim:.0f}% of window; "
+                        "narrow your MCP/tool profile rather than restarting with the same profile.")
     if stage == 60:
         advice = ("Keep context lean: prefer targeted reads/commands over dumping large raw logs, and checkpoint verified progress to disk."
                   if is_builder else
-                  "Protect #1 context from heavy raw I/O: isolate large read/telemetry/log/search sweeps in source-scout "
-                  "(returning bounded findings and locators) and multi-file build/test loops in #2 deep-builder; checkpoint verified progress to disk.")
-        return f"[agent-os context budget] {sample}. {advice}"
-    restart = " for a clean restart" if is_builder else ' and give the user a short 1-line command (`chief -i "Read <path> and ..."`)'
-    return (f"[agent-os context handoff] {sample} — approaching auto-compaction. Before starting another large loop, "
-            f"write a 1-page handoff file on disk (SPINE.md or a full readable path){restart}, "
-            "or save private checkpoint.md via session_artifacts and call new_context.")
+                  "#1 keeps 1–2 bounded lookups of known size. Send open-ended or bulk read/telemetry/log/search sweeps "
+                  "to source-scout (one question, one stop condition, findings + locators only) "
+                  "and multi-file build/test loops to #2 deep-builder.")
+        return f"[agent-os context budget] {sample}. {advice}{profile_note}"
+    restart = " for a clean restart." if is_builder else ": `chief -i 'Read <abs-path> and check HEAD before taking the next step.'`."
+    return (f"[agent-os context handoff] {sample}. For a same-environment reset, prefer session_artifacts "
+            "(checkpoint.md) then new_context when available. For a cross-terminal handoff, write a 1-page spine "
+            f"outside git repos with repo/worktree, expected commit SHA, verified state and next step{restart}{profile_note}")
 
 
-def mark_expected_summary(state, count, *, flag_data=None):
+def mark_expected_summary(state, count, *, flag_data=None, delta_count=1):
     last = _as_int(state.get("summary_count"))
     # A flag has a *before* snapshot. Without any baseline, a count already
     # visible at its prompt is the observed result, not a promise of count + 1.
-    before = _as_int(flag_data.get("summary_count")) if flag_data is not None else count
+    before = _as_int(flag_data.get("summary_count")) if flag_data is not None else None
     prior = [n for n in (before, last) if n is not None]
-    expected = max(prior) + 1 if prior else None
+    expected = max(prior) + delta_count if prior else None
     state["summary_count"] = max(expected, count or 0) if prior else count
     state["pending_summary_bump"] = count is None or (expected is not None and count < expected)
 
 
-def context_budget(state, events, count=None):
-    stage = _as_int(state.get("context_stage")) or 0
-    seen_pos = _as_int(state.get("context_seen_pos")) or 0
-    delta = scan_context_delta(events, seen_pos, state.get("context_seen_fp"), reconcile_window=True,
-                               need_reset_scan=(stage > 0 or bool(state.get("pending_trace_compaction"))))
-    if delta is None:
-        return
-    note = None
-    if delta["file_reset"]:
-        set_cursor(state, events, 0)
-        stage = state["context_stage"] = 0
-    if delta["window_reset"] == "compacted":
-        set_cursor(state, events, delta["reset_pos"])
-        if not state.pop("pending_trace_compaction", None):
-            stage = state["context_stage"] = 0
-            mark_expected_summary(state, count)
-            note = ANCHOR
-    elif delta["window_reset"] == "cleared":
-        stage = state["context_stage"] = 0
-        state.pop("pending_trace_compaction", None)
-        set_cursor(state, events, delta["usage_pos"] or delta["reset_pos"])
-    elif delta["hysteresis_reset"]:
+def _budget_from_delta(state, events, delta, stage, note):
+    usage = delta["usage"]
+    if delta["hysteresis_reset"] and stage:
         stage = state["context_stage"] = 0
         set_cursor(state, events, delta["usage_pos"])
-
-    usage = delta["usage"]
     if usage is None or usage[0] != "usage":
         return note
     _, inp, lim = usage
@@ -370,9 +410,16 @@ def context_budget(state, events, count=None):
             if pct >= threshold and stage < threshold:
                 state["context_stage"] = threshold
                 set_cursor(state, events, delta["usage_pos"])
-                budget = context_notice(threshold, pct, inp, lim, is_builder=os.environ.get("AGENT_OS_ROLE") == "builder")
+                budget = context_notice(threshold, pct, inp, lim, is_builder=os.environ.get("AGENT_OS_ROLE") == "builder",
+                                        tool_tokens=delta["tool_tokens"])
                 return f"{note}\n{budget}" if note else budget
+    if note:
+        set_cursor(state, events, delta["usage_pos"])  # Confirmed trace with a below-threshold post-reset sample.
     return note
+
+
+def context_budget(state, events, count=None):
+    return prompt_notice(state, events, count, None)
 
 
 def read_state(path):
@@ -392,49 +439,113 @@ def summary_count(workspace):
 
 
 def prompt_notice(state, events, count, flag_data):
-    last = _as_int(state.get("summary_count"))
-    if flag_data is not None:
-        before = _as_int(flag_data.get("summary_count"))
-        flag_pos = _as_int(flag_data.get("events_pos"))
-        kind = end = None
-        if events.is_file():
-            kind, end = completion_since(events, flag_pos or 0,
-                                         flag_data.get("events_fp") if flag_pos is not None else None,
-                                         include_failed=True)
-        yaml_bumped = before is not None and count is not None and count > before
-        if kind == "cleared" and not yaml_bumped:
-            state["context_stage"] = 0
-            state.pop("pending_trace_compaction", None)
-            if end is not None:
-                set_cursor(state, events, end)
-        elif kind != "compaction_failed" or yaml_bumped:
-            mark_expected_summary(state, count, flag_data=flag_data)
-            state["context_stage"] = 0
-            state.pop("pending_trace_compaction", None)
-            if end is not None:
-                set_cursor(state, events, end)
-            if kind not in ("compacted", "compaction_failed"):
-                state["pending_trace_compaction"] = True
-            return ANCHOR
-        # A failed attempt or an explicit clear consumes its flag without emitting an anchor.
+    has_events = events.is_file()
+    if (flag_data is not None and flag_data.get("events_pos") is None and flag_data.get("summary_count") is None
+            and not flag_data.get("workspace") and not has_events and not events.with_name("workspace.yaml").is_file()):
+        state["context_stage"] = 0
+        state["pending_trace_compaction"] = True
+        return ANCHOR
 
+    stage = _as_int(state.get("context_stage")) or 0
+    seen_pos = _as_int(state.get("context_seen_pos")) or 0
+    delta = None
+    if has_events:
+        delta = scan_context_delta(events, seen_pos, state.get("context_seen_fp"), reconcile_window=True,
+                                   need_reset_scan=(stage > 0 or bool(state.get("pending_trace_compaction"))
+                                                    or flag_data is not None), include_failed=flag_data is not None)
+    window = delta["window_reset"] if delta else None
+    flag_pos = None
+    failed_after_flag = False
+    unknown_replacement = False
+    if delta:
+        unknown_replacement = (delta["file_reset"] and delta["scan_capped"] and window is None
+                               and (delta["usage"] is None or delta["usage"][0] != "usage"))
+        if delta["file_reset"] and not unknown_replacement:
+            stage = state["context_stage"] = 0
+            set_cursor(state, events, 0)
+        if flag_data is not None:
+            pos = _as_int(flag_data.get("events_pos"))
+            if (pos is not None and pos >= 0 and (pos == 0 or flag_data.get("events_fp") is not None)
+                    and file_fingerprint(events, pos) == flag_data.get("events_fp")):
+                flag_pos = pos
+            failed_after_flag = delta["failed_pos"] is not None and (flag_pos is None or delta["failed_start"] >= flag_pos)
+        if window and state.get("ignored_reset_fp"):
+            if state["ignored_reset_fp"] == file_fingerprint(events, delta["reset_content_end"]):
+                window = None
+            else:
+                state.pop("ignored_reset_fp")
+    before = _as_int(flag_data.get("summary_count")) if flag_data is not None else None
+    last = _as_int(state.get("summary_count"))
+    if count is None and before is not None:
+        if last is None or not state.get("pending_summary_bump") or before >= last:
+            state["summary_count"] = before if last is None else max(last, before)
+            if last is not None and before >= last:
+                state.pop("pending_summary_bump", None)
+
+    pending_trace = False
+    if window:
+        pending_trace = state.pop("pending_trace_compaction", False)
+    if window == "cleared":
+        stage = state["context_stage"] = 0
+        set_cursor(state, events, delta["usage_pos"] or delta["reset_pos"])
+        if flag_pos is not None and delta["cleared_start"] < flag_pos and before is not None:
+            # The flag sampled YAML after the clear. Only a later bump can confirm it.
+            state["summary_count"] = before
+            state.pop("pending_summary_bump", None)
+        else:
+            # All applied records in this scan precede the newest reset (the clear).
+            # A completion already accounted for by YAML does not predict another bump.
+            unmatched = delta["compacted_count"] - int(bool(pending_trace))
+            if unmatched > 0:
+                mark_expected_summary(state, count, flag_data=flag_data, delta_count=unmatched)
+            elif count is not None and (not state.get("pending_summary_bump") or last is None or count >= last):
+                state["summary_count"] = count
+                state.pop("pending_summary_bump", None)
+            return _budget_from_delta(state, events, delta, stage, None)
+
+    trace_compacted = window == "compacted"
+    if trace_compacted:
+        reset_pos = delta["reset_pos"]
+        if flag_pos is not None and delta["reset_start"] < flag_pos:
+            # The flag is one-shot. Remember the pre-flag completion without acknowledging newer usage.
+            state["ignored_reset_fp"] = file_fingerprint(events, delta["reset_content_end"])
+            trace_compacted = False
+        elif pending_trace and delta["compacted_count"] == 1 and flag_pos is None and delta["cleared_pos"] is None:
+            set_cursor(state, events, reset_pos)
+            trace_compacted = False
+    last = _as_int(state.get("summary_count"))
+    yaml_new = False
     if count is not None:
-        pending = bool(state.get("pending_summary_bump"))
-        if pending and last is None:
-            last = max(1, count)
-        if not ((pending and count < last) or (not pending and count == last)):
+        if state.get("pending_summary_bump") and last is not None and count <= last:
+            if count == last:
+                state.pop("pending_summary_bump")
+        else:
+            yaml_new = ((last is not None and count > last) or
+                        (before is not None and count > before and (last is None or count > last)))
+            if not yaml_new and not trace_compacted:
+                state["summary_count"] = count
+                state.pop("pending_summary_bump", None)
+
+    note = None
+    if trace_compacted or yaml_new:
+        note = ANCHOR
+        stage = state["context_stage"] = 0
+        state.pop("pending_trace_compaction", None)
+        if yaml_new:
             state["summary_count"] = count
             state.pop("pending_summary_bump", None)
-            if last is not None and count > last:
-                state["context_stage"] = 0
-                state.pop("pending_trace_compaction", None)
-                if events.is_file():
-                    _, end = completion_since(events, _as_int(state.get("context_seen_pos")), state.get("context_seen_fp"))
-                    if end is not None:
-                        set_cursor(state, events, end)
-                return ANCHOR
-    if events.is_file():
-        return context_budget(state, events, count=count)
+        else:
+            mark_expected_summary(state, count, flag_data=flag_data)
+        if trace_compacted:
+            set_cursor(state, events, delta["reset_pos"])
+        else:
+            if delta and delta["safe_eof"] is not None:
+                set_cursor(state, events, delta["safe_eof"])
+            if not failed_after_flag:
+                state["pending_trace_compaction"] = True
+            return note
+    if delta and not unknown_replacement:
+        return _budget_from_delta(state, events, delta, stage, note)
 
 
 def handle(event, ev, root):
@@ -468,6 +579,8 @@ def handle(event, ev, root):
     with session_lock(root, sid):
         if event == "pre-compact":
             snapshot = {"summary_count": summary_count(workspace)}
+            if workspace.is_file():
+                snapshot["workspace"] = True
             if events.is_file():
                 with suppress(OSError):
                     size = events.stat().st_size
@@ -482,7 +595,11 @@ def handle(event, ev, root):
             orig_state = json.dumps(state, sort_keys=True)
             had_flag = flag.is_file()
             note = prompt_notice(state, events, summary_count(workspace), read_state(flag) if had_flag else None)
-            if json.dumps(state, sort_keys=True) == orig_state and not had_flag:
+            if json.dumps(state, sort_keys=True) == orig_state:
+                if had_flag:
+                    flag.unlink(missing_ok=True)
+                if note:
+                    return hook_output(ev, "UserPromptSubmit", additionalContext=note)
                 return  # Do not replace or prune on ordinary prompts.
         elif files:
             edits = state.get("edits") if isinstance(state.get("edits"), dict) else {}

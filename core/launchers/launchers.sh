@@ -25,7 +25,7 @@ _agent_os_python() {
   fi
   local cand
   for cand in python3 python; do
-    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys; assert sys.version_info >= (3, 9)" >/dev/null 2>&1; then
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -B -c "import sys; assert sys.version_info >= (3, 9)" >/dev/null 2>&1; then
       printf '%s' "$cand"
       return 0
     fi
@@ -33,10 +33,20 @@ _agent_os_python() {
   printf '%s' "python3"
 }
 
-# Plane 1 Principal (#1): zero-overhead launch (Gemini 4 Neon · Extra High · Long Context)
+# Plane 1 Principal (#1): top-level routing, independent of subagent settings
 chief() {
-  local m="${AGENT_OS_PRINCIPAL_MODEL:-gemini-4-neon}"
-  _agent_os_run_cli --model "$m" --reasoning-effort xhigh --context long_context --yolo "$@"
+  local settings="${COPILOT_HOME:-$HOME/.copilot}/settings.json" eff=xhigh ctx=long_context parsed
+  local cli_args=(--model "${AGENT_OS_PRINCIPAL_MODEL:-gemini-4-neon}")
+  if [ -f "$settings" ] && parsed="$("$(_agent_os_python)" -B -c '
+import json, pathlib, sys
+d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8-sig"))
+print(d.get("effortLevel") or "xhigh", d.get("contextTier") or "long_context", sep="\t")
+' "$settings" 2>/dev/null)"; then
+    IFS=$'\t' read -r eff ctx <<< "$parsed"
+  fi
+  [ "$eff" = inherit ] || cli_args+=(--reasoning-effort "$eff")
+  [ "$ctx" = inherit ] || cli_args+=(--context "$ctx")
+  _agent_os_run_cli "${cli_args[@]}" --yolo "$@"
 }
 
 # Plane 2 Deep Builder (#2): follows deep-builder routing in ~/.copilot/settings.json
@@ -50,7 +60,7 @@ eng() {
   ctx="long_context"
 
   if [ -f "$settings_file" ] && command -v "$py" >/dev/null 2>&1; then
-    parsed="$("$py" - "$settings_file" <<'PY' 2>/dev/null || true
+    parsed="$("$py" -B - "$settings_file" <<'PY' 2>/dev/null || true
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
 d = json.loads(p.read_text(encoding="utf-8-sig"))
@@ -88,11 +98,11 @@ agent-os-preset() {
   py="$(_agent_os_python)"
   script="$HOME/.agent-os/core/bin/set_models.py"
   if [ "$#" -eq 0 ]; then
-    "$py" "$script" status
+    "$py" -B "$script" status
   elif [ "$1" = "status" ] || [ "$1" = "list" ] || [ "$1" = "apply" ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
-    "$py" "$script" "$@"
+    "$py" -B "$script" "$@"
   else
-    "$py" "$script" apply "$@"
+    "$py" -B "$script" apply "$@"
   fi
 }
 
@@ -111,9 +121,9 @@ cockpit() {
   fi
   py="$(_agent_os_python)"
   if [ "$#" -gt 0 ]; then
-    "$py" "$script" --html "$out" "$@" || return $?
+    "$py" -B "$script" --html "$out" "$@" || return $?
   else
-    "$py" "$script" --roots "$PWD" --html "$out" || return $?
+    "$py" -B "$script" --roots "$PWD" --html "$out" || return $?
   fi
   echo "Cockpit ready: file://$out"
 }

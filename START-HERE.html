@@ -135,7 +135,7 @@
 <body>
 <div class="wrap">
   <div class="topbar">
-    <div class="brand">Dual-Plane Agent OS · v2.5.1</div>
+    <div class="brand">Dual-Plane Agent OS · v2.5.2</div>
     <nav class="topnav" aria-label="Handbook navigation">
       <a href="#why">Why It Works</a>
       <a href="#architecture">Architecture</a>
@@ -220,7 +220,7 @@
     <div class="grid-4">
       <div class="card b-p1">
         <div class="card-h">Whole-System Check Over Patching</div>
-        <p>Run <code>source-scout</code> before framing. When new criticism arrives, check whole-system invariants and delete redundant structures instead of stacking symptom patches.</p>
+        <p>When new criticism arrives, check whole-system invariants and delete redundant structures instead of stacking symptom patches.</p>
       </div>
       <div class="card b-p2">
         <div class="card-h">Single-Brain Ownership</div>
@@ -289,12 +289,15 @@ fi</code></pre>
       <div class="tab-panel" id="i-test">
         <p><code>install.py</code> runs the full verification suite automatically, or invoke it manually anytime:</p>
 <pre><code>python3 -m unittest discover -s tests -v</code></pre>
-        <p>All roles use <code>long_context</code>. With <code>balanced</code> (default), the Principal uses Gemini xhigh; general-purpose and editorial use Gemini high; builder and critics use Astra xhigh; task uses Astra high; scout and explore use Sol high and medium. <code>gemini-forward</code> moves builder, task and scouts to Gemini; critics stay on Astra.</p>
+        <p>Both presets default to <code>long_context</code>. With <code>balanced</code> (default), the Principal uses Gemini xhigh; general-purpose and editorial use Gemini high; builder and critics use Astra xhigh; task uses Astra high; scout and explore use Sol high and medium. <code>gemini-forward</code> moves builder, task and scouts to Gemini; critics stay on Astra.</p>
       </div>
     </div>
     <p>Fresh installs and untouched <code>legacy (...)</code> presets adopt <code>balanced</code>; custom routing, including <code>inherit</code>, stays in place. Use <code>--sync-models</code> only to overwrite routing. Check the result with <code>agent-os-preset</code>.</p>
     <p>Both presets fill missing <code>toolSearch</code>, <code>contextManagementTools</code>, footer indicators (effort, context, permission mode and schedules), and <code>subagents.maxDepth: 1</code>. Tool search defers unused MCP tool schemas on responses-surface models (substantially lowering Turn-0 tool-definition tokens), while chat-surface models cleanly fall back without losing tools.</p>
-    <p>Guard A in <code>guardrails.py</code> uses the last observed main request to advise I/O isolation at 60% and a handoff at 75%, then re-anchors once after compaction. Other guards ask before short recurring schedules and flag repeated Main edits or verifier runs. Use <code>--no-hooks</code> to leave registration unchanged, or <code>--prune-hooks</code> to remove the unedited managed file. <code>agent-os-doctor</code> checks settings, traces and instruction size; at a peak observed main request of 75% or higher it reports the sample alongside main-agent totals for tool starts and dispatch attempts.</p>
+    <p><strong>Cross-Harness Support:</strong> Copilot CLI gets managed instructions, agents, skill, settings and session hooks.<br>
+      Claude Code gets agent files if <code>~/.claude</code> exists; Claude Code and Codex CLI can use the contracts and Plane-0 verifiers without Copilot settings or automatic hook registration.</p>
+    <p>Guard A in <code>guardrails.py</code> scans up to 4 MiB for the last observed Main request: isolate I/O at 60%, prepare a handoff at 75%, or narrow the MCP/tool profile if tool definitions alone use at least 30% of the window. An applied trace completion or a summary-count increment confirms compaction; an attempted <code>preCompact</code> alone stays silent. Other guards ask before short recurring schedules and flag repeated Main edits or verifier runs. Use <code>--no-hooks</code> to leave registration unchanged, or <code>--prune-hooks</code> to remove the unedited managed file.</p>
+    <p><code>agent-os-doctor</code> checks settings, traces and instruction size. At a peak of 75% or higher it compares the first and peak observed Main requests, including the first tool-definition baseline and main-agent totals for tool starts and dispatch attempts. It flags tool definitions at 30% of capacity and single user-turn growth of 20 percentage points or more.</p>
   </section>
 
   <section id="daily">
@@ -312,7 +315,7 @@ fi</code></pre>
           <tr>
             <td><strong>New investigation, design, or communication task</strong></td>
             <td>Start your interactive Principal session and state the outcome.</td>
-            <td>Keep small in-context edits in <code>#1</code>. For multi-file build/test loops, hand <code>deep-builder</code> verified <code>file:line</code> locators, invariants, and verification commands. Checkpoint Principal milestones in <code>SPINE.md</code>; reserve <code>.work/receipt.json</code> for the builder.</td>
+            <td>#1 runs 1–2 bounded lookups when output size is known upfront. Send open-ended exploration or bulk telemetry/log/code sweeps to <code>source-scout</code>: one question, one stop condition, findings + locators only. For multi-file build/test loops, hand <code>deep-builder</code> verified <code>file:line</code> locators, invariants, and verification commands. Reserve <code>.work/receipt.json</code> for the builder.</td>
           </tr>
           <tr>
             <td><strong>Optional resumable pipeline</strong></td>
@@ -388,8 +391,9 @@ fi</code></pre>
       <div class="card b-p0">
         <div class="card-h">Option B: 5-second handoff</div>
         <ol>
-          <li>At 75% or when shifting tracks, write a 1-page file on disk (<code>SPINE.md</code> or a fully qualified readable path): exact artifact/PR/revision, proved invariants, open human decisions and next authorized step. Cancel obsolete timers.</li>
-          <li>Give the user one short line: <code>chief -i "Read SPINE.md and take the next authorized step."</code> Keep state in the file. After compaction, re-read the living spec. After <code>/clear</code>, ask the fresh session to read the handoff path; before <code>new_context</code>, save private <code>checkpoint.md</code> via <code>session_artifacts</code>.</li>
+          <li>At 75%, prefer native <code>session_artifacts</code> (<code>checkpoint.md</code>) then <code>new_context</code> when available for a same-environment reset.</li>
+          <li>For a cross-terminal or track-change handoff, write a 1-page spine outside git repos (session <code>files/</code> or scratch): repo/worktree, expected commit SHA, verified state and next step. Cancel obsolete timers. Give one short line: <code>chief -i 'Read &lt;abs-path&gt; and check HEAD before taking the next step.'</code> Escape an apostrophe as <code>''</code> in PowerShell or <code>'\''</code> in Bash; keep state in the file.</li>
+          <li>After compaction, re-read the living spec. After <code>/clear</code>, ask the fresh session to read the handoff path.</li>
         </ol>
       </div>
     </div>

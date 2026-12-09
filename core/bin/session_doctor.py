@@ -11,7 +11,7 @@ import time
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
-from guardrails import HOOKS, classify_trace_event, edit_paths, short_create, tool_args
+from guardrails import HOOKS, classify_trace_event, edit_paths, positive_token_count, short_create, tool_args, tool_token_count
 
 
 def read_object(path, issues):
@@ -131,33 +131,146 @@ def journal_chain(path):
     return paths[::-1], missing
 
 
+class TurnGrowth:
+    """Keep segment endpoints, not journal rows. Late failures belong to the initiating turn."""
+
+    def __init__(self):
+        self.cur_turn = self.worst = None
+        self.user_turn_num = 0
+        self.call_to_turn = {}
+        self.reset_window()
+
+    def reset_window(self):
+        self.start = self.last_turn_end = self.model = None
+
+    def message(self, data):
+        src = data.get("source")
+        if src == "memory" or (isinstance(src, str) and src.startswith("agent-")):
+            return
+        scheduled = isinstance(src, str) and src.startswith("schedule-")
+        if not scheduled:
+            if data.get("delivery") == "steering":
+                if self.cur_turn is None or self.cur_turn["kind"] != "user":
+                    self.cur_turn = None
+                    self.reset_window()
+                return
+            self.user_turn_num += 1
+        self.cur_turn = {"kind": "scheduled" if scheduled else "user", "turn": None if scheduled else self.user_turn_num,
+                         "tool_starts": 0, "untracked_starts": 0, "tool_failures": 0, "subagent_dispatches": 0,
+                         "best_growth": None}
+        self.start = self.last_turn_end
+        self.model = self.start[3] if self.start else None
+        self.last_turn_end = None  # An empty turn cannot supply the next turn's anchor.
+
+    def sample(self, pct, inp, lim, model):
+        turn = self.cur_turn
+        if turn is None:
+            return
+        model = model if isinstance(model, str) and model else None
+        if self.start is None or self.start[2] != lim or (self.model and model and self.model != model):
+            self.start = (pct, inp, lim, model)
+            self.model = model
+        self.model = model or self.model
+        self.last_turn_end = (pct, inp, lim, self.model)
+        growth = (inp - self.start[1]) / lim * 100.0
+        if growth > 0 and (turn["best_growth"] is None or growth > turn["best_growth"]["delta_pct"]):
+            turn["best_growth"] = {"delta_pct": growth, "delta_tokens": inp - self.start[1],
+                                   "from_pct": self.start[0], "to_pct": pct, "max_prompt_tokens": lim}
+            if turn["kind"] == "user" and (self.worst is None or growth > self.worst["best_growth"]["delta_pct"]):
+                self.worst = turn
+
+    def tool_start(self, call_id, dispatched):
+        if self.cur_turn is not None:
+            self.cur_turn["tool_starts"] += 1
+            self.cur_turn["subagent_dispatches"] += dispatched
+            if isinstance(call_id, str) and call_id:
+                self.call_to_turn[call_id] = self.cur_turn
+            elif call_id is None:
+                self.cur_turn["untracked_starts"] += 1
+
+    def tool_complete(self, call_id, success):
+        turn = None
+        if isinstance(call_id, str) and call_id:
+            turn = self.call_to_turn.pop(call_id, None)
+        elif call_id is None and self.cur_turn is not None and self.cur_turn["untracked_starts"]:
+            turn = self.cur_turn
+            turn["untracked_starts"] -= 1
+        if success is False and turn is not None:
+            turn["tool_failures"] += 1
+
+    def result(self):
+        if self.worst is not None:
+            return {**self.worst["best_growth"],
+                    **{k: self.worst[k] for k in ("turn", "tool_starts", "tool_failures", "subagent_dispatches")}}
+
+
+def context_sample(ev):
+    usage = ev["data"]["usage"]
+    inp, lim = positive_token_count(usage.get("inputTokens")), positive_token_count(usage.get("maxPromptTokens"))
+    tok = tool_token_count(ev)
+    if inp is None and lim is None and tok is None:
+        return None
+    return {"pct": inp / lim * 100 if inp and lim else None, "input_tokens": inp, "max_prompt_tokens": lim,
+            "tool_tokens": tok, "tool_capacity_pct": tok / lim * 100 if tok is not None and lim else None,
+            "tool_input_share_pct": tok / inp * 100 if tok is not None and inp else None}
+
+
+def rounded_percentages(row):
+    if row is not None:
+        return {k: round(v, 1) if k.endswith("pct") and v is not None else v for k, v in row.items()}
+
+
+def display_pct(value):
+    return "unknown" if value is None else f"{value:.1f}%"
+
+
 def scan_session(path, tool_search):
     edits, issues = Counter(), []
     peak = None
-    peak_ctx = None
+    first_context = peak_context = None
+    peak_pct = 0.0
+    turns = TurnGrowth()
     main_tool_calls = subagent_dispatches = 0
     compactions = post_calls = builders = verifiers = schedules = malformed = 0
     paths, missing = journal_chain(path)
     for name in missing:
         issues.append(f"Journal chain incomplete: missing predecessor {name}; totals cover available journal files only.")
+    replaying = False
     for index, journal in enumerate(paths):
         for ev in journal_rows(journal):
-            if index and isinstance(ev, dict) and ev.get("checkpoint") is True:
+            copied = isinstance(ev, dict) and ev.get("checkpoint") is True
+            if index and copied:
                 continue  # Its original is in a loaded predecessor. Keep copies in the oldest available file.
             if not isinstance(ev, dict) or not isinstance(ev.get("data"), dict):
                 malformed += 1
                 continue
+            if replaying and not copied:
+                turns.cur_turn = None
+                turns.reset_window()  # No continuous trace from the checkpoint to this live record.
+            replaying = bool(missing and copied)
             kind, data = ev.get("type"), ev["data"]
             if any(obj.get(k) for obj in (ev, data) for k in ("agentId", "agent_id")):
                 continue
-            classified = classify_trace_event(ev)
-            if classified and classified[0] == "compacted":
-                compactions += 1
-            elif classified and classified[0] == "usage":
-                _, inp, lim = classified
-                pct = (inp / lim) * 100.0
-                if peak_ctx is None or pct >= peak_ctx[0]:
-                    peak_ctx = (pct, inp, lim)
+            classified = classify_trace_event(ev, include_checkpoint=True)
+            if classified and classified[0] in ("compacted", "cleared"):
+                compactions += classified[0] == "compacted"
+                turns.reset_window()
+            elif kind == "session.model_change":
+                turns.reset_window()
+            elif classified and classified[0] in ("usage", "usage_unknown"):
+                sample = context_sample(ev)
+                if first_context is None:
+                    first_context = sample
+                if classified[0] == "usage":
+                    _, inp, lim = classified
+                    pct = sample["pct"]
+                    if pct >= peak_pct:
+                        peak_pct, peak_context = pct, sample
+                    turns.sample(pct, inp, lim, data["usage"].get("model") or data.get("model"))
+            elif kind == "user.message":
+                turns.message(data)
+            elif kind == "tool.execution_complete":
+                turns.tool_complete(data.get("toolCallId"), data.get("success"))
             elif kind == "session.tool_baseline":
                 row = baseline(data)
                 if (peak is None or peak["loaded"] is None
@@ -167,6 +280,7 @@ def scan_session(path, tool_search):
                 name = str(data.get("toolName") or "").lower()
                 main_tool_calls += 1
                 subagent_dispatches += name in ("task", "agent")
+                turns.tool_start(data.get("toolCallId"), name in ("task", "agent"))
                 args = tool_args(data.get("arguments"))
                 dispatch = (args.get("agent_type") or args.get("subagent_type")) if name in ("task", "agent") else None
                 verifiers += dispatch == "clean-verifier"
@@ -189,10 +303,23 @@ def scan_session(path, tool_search):
             else:
                 reason = "check model surface and deferred loading"
             issues.append(f"{peak['loaded']} tools loaded: {reason}.")
-    if peak_ctx is not None and peak_ctx[0] >= 75.0:
-        pct, inp, lim = peak_ctx
-        issues.append(f"Peak observed main request: {pct:.1f}% ({inp // 1000}K/{lim // 1000}K); "
+    if peak_pct >= 75.0:
+        inp, lim = peak_context["input_tokens"], peak_context["max_prompt_tokens"]
+        tok = first_context["tool_tokens"]
+        tools = ("tool defs: unknown" if tok is None else
+                 f"tool defs: {tok / 1000:g}K / {display_pct(first_context['tool_capacity_pct'])} cap, "
+                 f"{display_pct(first_context['tool_input_share_pct'])} of first observed")
+        issues.append(f"Peak observed main request: {peak_pct:.1f}% ({inp // 1000}K/{lim // 1000}K); "
+                      f"first observed: {display_pct(first_context['pct'])} ({tools}); "
                       f"main-agent totals: {main_tool_calls} tool starts, {subagent_dispatches} dispatch attempts.")
+    if first_context and first_context["tool_capacity_pct"] is not None and first_context["tool_capacity_pct"] >= 30.0:
+        issues.append(f"High tool-definition baseline: {first_context['tool_capacity_pct']:.1f}% of window "
+                      "on the first observed Main request; narrow your MCP/tool profile.")
+    worst = turns.result()
+    if worst and worst["delta_pct"] >= 20.0:
+        issues.append("Worst single-turn growth: user#{turn} +{delta_pct:.1f}% ({from_pct:.1f}% -> {to_pct:.1f}%; "
+                      "{tool_starts} Main tool starts, {tool_failures} failures, "
+                      "{subagent_dispatches} subagent dispatches).".format(**worst))
     if post_calls >= 100 and not builders:
         issues.append(f"Post-compaction Main sprawl: {post_calls} calls, 0 deep-builder dispatches; review the handoff.")
     if verifiers >= 3:
@@ -204,8 +331,10 @@ def scan_session(path, tool_search):
         issues.append(f"{schedules} short-interval manage_schedule creates; prefer event-driven waits.")
     if malformed:
         issues.append(f"Skipped {malformed} malformed trace record(s).")
+    first_context, peak_context, worst = map(rounded_percentages, (first_context, peak_context, worst))
     return {"session": path.parent.name, "baselines": [peak] if peak is not None else [], "compactions": compactions,
-            "peak_context_pct": round(peak_ctx[0], 1) if peak_ctx else None,
+            "peak_context_pct": peak_context["pct"] if peak_context else None,
+            "first_context": first_context, "peak_context": peak_context, "worst_turn_growth": worst,
             "main_tool_calls": main_tool_calls, "subagent_dispatches": subagent_dispatches,
             "post_compaction_main_calls": post_calls, "post_compaction_builder_calls": builders,
             "verifier_dispatches": verifiers, "main_edits": edits, "short_schedules": schedules, "findings": issues}

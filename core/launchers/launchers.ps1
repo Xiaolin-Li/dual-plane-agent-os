@@ -24,6 +24,14 @@ function _agent_os_python {
   return 'python'
 }
 
+function _agent_os_apply_setting($data, $name, [hashtable]$result, $key) {
+  $property = $data.PSObject.Properties[$name]
+  if ($property -and $property.Value) {
+    if ($property.Value -eq 'inherit') { $result[$key] = $null }
+    else { $result[$key] = [string]$property.Value }
+  }
+}
+
 function _agent_os_read_role {
   param(
     [string]$Role = 'deep-builder',
@@ -37,26 +45,41 @@ function _agent_os_read_role {
   if (-not (Test-Path $settingsPath)) { return $res }
   try {
     $data = Get-Content -Path $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($data.contextTier -and $data.contextTier -ne 'inherit') { $res.context = [string]$data.contextTier }
-    $agents = $null
-    if ($data.subagents -and $data.subagents.agents) { $agents = $data.subagents.agents }
+    $context = $data.PSObject.Properties['contextTier']
+    if ($context -and $context.Value -and $context.Value -ne 'inherit') { $res.context = [string]$context.Value }
+    $subagents = $data.PSObject.Properties['subagents']
+    $agents = if ($subagents -and $subagents.Value -and $subagents.Value.PSObject.Properties['agents']) {
+      $subagents.Value.agents
+    }
     if ($agents -and $agents.PSObject.Properties[$Role]) {
       $rcfg = $agents.PSObject.Properties[$Role].Value
-      if ($rcfg.model -eq 'inherit') { $res.model = $null }
-      elseif ($rcfg.model) { $res.model = [string]$rcfg.model }
-      if ($rcfg.effortLevel -eq 'inherit') { $res.effort = $null }
-      elseif ($rcfg.effortLevel) { $res.effort = [string]$rcfg.effortLevel }
-      if ($rcfg.contextTier -eq 'inherit') { $res.context = $null }
-      elseif ($rcfg.contextTier) { $res.context = [string]$rcfg.contextTier }
+      _agent_os_apply_setting $rcfg 'model' $res 'model'
+      _agent_os_apply_setting $rcfg 'effortLevel' $res 'effort'
+      _agent_os_apply_setting $rcfg 'contextTier' $res 'context'
     }
   } catch { }
   return $res
 }
 
-# Plane 1 Principal (#1): Gemini 4 Neon, extra high, long context
+function _agent_os_read_principal {
+  $homeDir = if ($env:COPILOT_HOME) { $env:COPILOT_HOME } else { Join-Path $env:USERPROFILE '.copilot' }
+  $cfg = @{ effort = 'xhigh'; context = 'long_context' }
+  try {
+    $data = Get-Content -LiteralPath (Join-Path $homeDir 'settings.json') -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+    _agent_os_apply_setting $data 'effortLevel' $cfg 'effort'
+    _agent_os_apply_setting $data 'contextTier' $cfg 'context'
+  } catch { }
+  return $cfg
+}
+
+# Plane 1 Principal (#1): top-level routing, independent of subagent settings
 function chief {
   $m = if ($env:AGENT_OS_PRINCIPAL_MODEL) { $env:AGENT_OS_PRINCIPAL_MODEL } else { 'gemini-4-neon' }
-  $all = @('--model', $m, '--reasoning-effort', 'xhigh', '--context', 'long_context', '--yolo') + $args
+  $cfg = _agent_os_read_principal
+  $all = @('--model', $m)
+  if ($cfg.effort) { $all += @('--reasoning-effort', $cfg.effort) }
+  if ($cfg.context) { $all += @('--context', $cfg.context) }
+  $all += @('--yolo') + $args
   _agent_os_run_cli -CliArgs $all
 }
 
@@ -83,11 +106,11 @@ function agent-os-preset {
   $py = _agent_os_python
   $script = Join-Path $env:USERPROFILE '.agent-os\core\bin\set_models.py'
   if ($args.Count -eq 0) {
-    & $py $script status
+    & $py -B $script status
   } elseif ($args[0] -in @('status', 'list', 'apply', '-h', '--help')) {
-    & $py $script @args
+    & $py -B $script @args
   } else {
-    & $py $script apply @args
+    & $py -B $script apply @args
   }
 }
 
@@ -108,9 +131,9 @@ function cockpit {
   }
   $py = _agent_os_python
   if ($args.Count -gt 0) {
-    & $py $script --html $out @args
+    & $py -B $script --html $out @args
   } else {
-    & $py $script --roots (Get-Location).Path --html $out
+    & $py -B $script --roots (Get-Location).Path --html $out
   }
   if ($LASTEXITCODE -eq 0 -and (Test-Path $out)) {
     Write-Output "Cockpit ready: file:///$($out -replace '\\','/')"

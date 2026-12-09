@@ -338,6 +338,8 @@ def detect_status(settings_path: pathlib.Path, presets: dict[str, pathlib.Path])
         "closest_preset": best_base,
         "diffs_from_closest": best_diffs,
         "principal_launch_default": os.environ.get("AGENT_OS_PRINCIPAL_MODEL") or "gemini-4-neon",
+        "principal_effort": data.get("effortLevel") or "xhigh",
+        "principal_context": data.get("contextTier") or "long_context",
         "roles": roles_summary,
         "env_overrides": env_overrides,
     }
@@ -403,7 +405,9 @@ def main(argv: list[str] | None = None) -> int:
                     label = f"custom (closest: {st['closest_preset']})"
                 print(f"Active preset : {label}")
                 print(f"Settings file : {st['settings_path']}")
-                print(f"  #1 chief    : {st['principal_launch_default']} (xhigh, long_context)")
+                routing = ["no launcher override" if st[k] == "inherit" else st[k]
+                           for k in ("principal_effort", "principal_context")]
+                print(f"  #1 chief    : {st['principal_launch_default']} ({', '.join(routing)})")
                 for role, cfg in st["roles"].items():
                     print(f"  {role:18s}: {cfg['model']} ({cfg['effortLevel']}, {cfg['contextTier']})")
                 if st["active_preset"] == "custom" and st["diffs_from_closest"]:

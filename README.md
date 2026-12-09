@@ -1,4 +1,4 @@
-# Dual-Plane Agent OS · v2.5.1
+# Dual-Plane Agent OS · v2.5.2
 
 A lightweight, harness-native operating system for coding and engineering agents. Its [core operating contract](core/AGENTS.md) enforces whole-system invariant checks over symptom patching, single-brain ownership without parallel tool-less reasoning clones, and an end-user rendered-state gate for human-facing artifacts. Open [START-HERE.html](START-HERE.html) in a browser for the architecture diagram and interactive operator handbook.
 
@@ -15,20 +15,23 @@ Both presets enable `toolSearch`, `contextManagementTools`, footer indicators (m
 
 ## Core vs Optional
 
+**Cross-Harness Support:** Copilot CLI gets managed instructions, agents, skill, settings and session hooks.<br>
+Claude Code gets agent files if `~/.claude` exists; Claude Code and Codex CLI can use the contracts and Plane-0 verifiers without Copilot settings or automatic hook registration.
+
 | Scope | What it installs |
 |---|---|
 | Core | Four agents (`source-scout`, `deep-builder`, `clean-verifier`, `editorial-designer`), `human-grade-engineering`, Plane-0 verifiers and contracts, shell launchers, presets, and managed instructions. Agents and the skill go under `$COPILOT_HOME` (default `~/.copilot`); agents also go under `~/.claude` if it exists. Runtime tools live under `~/.agent-os/core/`. |
 | `--with-optional` | `dual-plane-mission` (native `@github/copilot-sdk/extension` workflow), `cockpit.py`, `spawn_worker.py` and the continuation hook with its example configuration. |
 | `--pack vm-ops` (Linux) | VM preflight and background runner, plus `spawn_worker.py` only. |
 | `--prune-optional` | Remove the installed optional files. Pruning takes precedence; the VM background runner requires the spawner. |
-| Core session hooks (`$COPILOT_HOME/hooks/agent-os.json`) | Guard A in `guardrails.py` uses the last observed main request to advise I/O isolation at 60% and a handoff at 75%, then re-anchors once after compaction. The other guards ask before schedules of 15 minutes or less, flag every fourth Main edit to one file and nudge from the third verifier run. Ordinary turns stay silent. |
+| Core session hooks (`$COPILOT_HOME/hooks/agent-os.json`) | Guard A scans up to 4 MiB of journal for the last observed Main request: isolate I/O at 60%, prepare a handoff at 75%, or narrow the MCP/tool profile if tool definitions alone use at least 30% of the window. An applied trace completion or a summary-count increment confirms compaction; an attempted `preCompact` alone stays silent. The other guards ask before schedules of 15 minutes or less, flag every fourth Main edit to one file and nudge from the third verifier run. |
 | `--no-hooks` / `--prune-hooks` | Skip registration (leave existing hooks alone) / remove only the unedited managed registration. PowerShell: `-NoHooks` / `-PruneHooks`. |
 
 Use the switches with `python install.py` or `bash install.sh`. With `install.ps1`, use `-WithOptional` or `-PruneOptional`. Ordinary reinstalls fill missing model fields and preserve explicit routing (including `inherit`).
 
 ## Model Routing and Launchers
 
-All roles use `long_context`. `eng` follows `deep-builder` in `settings.json`; `chief` launches the Principal.
+Both presets default to `long_context`. `eng` follows `deep-builder` in `settings.json`; `chief` reads top-level `effortLevel` and `contextTier`. `inherit` omits the corresponding launcher flag.
 
 | Command / role | `balanced` (default) | `gemini-forward` |
 |---|---|---|
@@ -41,13 +44,15 @@ All roles use `long_context`. `eng` follows `deep-builder` in `settings.json`; `
 
 `agent-os-preset list` shows the recipes; `agent-os-preset` shows active routing. Switch with `agent-os-preset balanced` or `agent-os-preset gemini-forward`. `wt-new <repo> <branch>` creates an isolated worktree. Installing the optional tools enables `cockpit`.
 
-**5-second handoff.** At 75% or when changing tracks, write a 1-page file on disk (`SPINE.md` or a fully qualified readable path): exact artifact/PR/revision, proved invariants, open human decisions, next authorized step. Give the user one short command, not the inline state:
+**5-second handoff.** At 75%, prefer native `session_artifacts` (`checkpoint.md`) then `new_context` when available for a same-environment reset. For a cross-terminal or track-change handoff, write a 1-page spine outside git repos (session `files/` or scratch): repo/worktree, expected commit SHA, verified state and next step. Give the user one short command, not the inline state:
 
 ```bash
-chief -i "Read SPINE.md and take the next authorized step."
+chief -i 'Read <abs-path> and check HEAD before taking the next step.'
 ```
 
-After compaction, re-read the living spec. After `/clear`, ask the fresh session to read the handoff path; before `new_context`, save private `checkpoint.md` via `session_artifacts`. `agent-os-doctor` checks settings, recent traces and instruction size; at a peak observed main request of 75% or higher it reports the sample alongside main-agent totals for tool starts and dispatch attempts. Use `--days 7 --roots . --json` for a scoped report.
+Escape an apostrophe in the path as `''` in PowerShell or `'\''` in Bash. After compaction, re-read the living spec. After `/clear`, ask the fresh session to read the handoff path.
+
+`agent-os-doctor` checks settings, recent traces and instruction size. At a peak of 75% or higher it compares the first and peak observed Main requests, including the first tool-definition baseline and main-agent totals for tool starts and dispatch attempts. It flags tool definitions at 30% of capacity and single user-turn growth of 20 percentage points or more. Use `--days 7 --roots . --json` for a scoped report.
 
 ## Plane-0 Checks
 
