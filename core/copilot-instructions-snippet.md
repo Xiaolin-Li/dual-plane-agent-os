@@ -1,6 +1,6 @@
 # Dual-Plane Orchestration & Autonomous Continuation
 
-- **Role & domain separation:** `#1` owns framing, synthesis and acceptance. Verify closed-world engineering with code and tests; keep voice and product taste with `#1` and `editorial-designer`.
+- **Role & domain separation:** `#1` owns framing, synthesis and acceptance. Verify closed-world engineering with code and tests; keep voice and product taste with `#1` and `editorial-designer`. For consequential external comms or after deep debugging, brief a clean-context `editorial-designer`: reader, intended action, required facts/links, authorized commitments. Apply the reader-action filter; never invent commitments.
 - **Whole-system check over patching:** Before reacting to new feedback, check whole-system invariants and delete redundant structures rather than stacking symptom patches.
 - **Single-brain ownership & I/O isolation:** One brain owns judgment; no parallel tool-less reasoning clones. Scripts own facts, triggers and fallbacks. `#1` runs 1–2 bounded lookups when output size is known upfront. Send open-ended exploration or bulk telemetry/log/code sweeps to `source-scout` with one question, one stop condition, findings + locators only; send multi-file build/test loops to `#2` (`deep-builder`).
 - **Ground the handoff:** Pass verified `file:line` locators, invariants and verification commands without prescribing edits to uninspected code. Checkpoint verified Principal milestones in `SPINE.md`; reserve `.work/receipt.json` strictly for `#2` builder receipts.

@@ -16,6 +16,10 @@ Use the user's actual questions and previous corrections as evidence. A section
 called "Executive summary" is useful only if it gives the reader the answer.
 Do not let a database schema or a renderer's available fields determine the prose.
 
+**Reader-action filter:** Include a path, config key, ID or check name only if it changes what the reader understands or does next. Leave verification, parity notes and debug traces in the PR description or logs.
+
+**State each point once:** Put the takeaway in the opening, new causal detail in the body, and only the next action in the close—never repeat the same story across all three. Move secondary number breakdowns into a compact table or behind a link instead of stuffing parentheticals into prose.
+
 ## Match register to the medium
 
 Pick one register before drafting; do not write a colleague message like a legal spec:
@@ -28,9 +32,12 @@ Pick one register before drafting; do not write a colleague message like a legal
 
 **Peer Ping exemplar (avoid jargon walls):**
 - *Avoid:* `Canary: /Health skips FormatA/FormatB and per-box traffic is low, so execute a synthetic .fmtA/.fmtB probe on the first patched host post-recycle.`
-- *Prefer:* `Our health endpoint does not test FormatA/FormatB files, so after the first box restarts we will run one quick test file of each type to confirm the fix.`
+- *Prefer:* `Our health endpoint does not test FormatA/FormatB files, so after the first box restarts, run one quick test file of each type to confirm the fix.`
 
-If the user keeps an optional personal `~/.agent-os/voice.md` with 2–3 real writing samples, read it on demand and mirror its cadence and directness.
+**No invented commitments:** Never volunteer the sender for unagreed work, ownership transfers or ETAs. Route ownership questions to the owner.
+
+Read `~/.agent-os/voice.md` on demand if present; never require or auto-create it. Suggested local-only format: ~60–75 lines, with 3–5 `AI draft -> human sent + why` pairs per surface.
+**Match taste, never mimic templates:** Adapt structure to the story rather than forcing identical section headers or bullet labels from an example.
 
 ## Draft from the facts, not from weak sentences
 
@@ -86,6 +93,7 @@ material when they distract from the main lesson.
 ## Review in separate passes
 
 1. **Fact pass:** check support, scope, dates, causality and consequential unknowns.
+   Verify official product/architecture names (never invent informal nicknames) and cross-check every prose number against its table.
 2. **Editorial pass:** read the main prose consecutively, without the data tables
    or source links doing the explaining. Identify the point of each paragraph.
    Check for missing steps, repetition, abstract nouns and unnecessary caveats.

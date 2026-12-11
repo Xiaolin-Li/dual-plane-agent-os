@@ -1,4 +1,4 @@
-# Dual-Plane Agent OS · v2.5.2
+# Dual-Plane Agent OS · v2.5.3
 
 A lightweight, harness-native operating system for coding and engineering agents. Its [core operating contract](core/AGENTS.md) enforces whole-system invariant checks over symptom patching, single-brain ownership without parallel tool-less reasoning clones, and an end-user rendered-state gate for human-facing artifacts. Open [START-HERE.html](START-HERE.html) in a browser for the architecture diagram and interactive operator handbook.
 

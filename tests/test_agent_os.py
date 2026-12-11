@@ -1927,9 +1927,10 @@ export async function joinSession({ workflows }) {
 """,
                 encoding="utf-8",
             )
-            wf_src = wf.read_text(encoding="utf-8").replace(
-                '"@github/copilot-sdk/extension"', f'"{loader_mjs.as_uri()}"'
-            )
+            expected = 'from "@github/copilot-sdk/extension";'
+            wf_src = wf.read_text(encoding="utf-8")
+            self.assertEqual(wf_src.count(expected), 1)
+            wf_src = wf_src.replace(expected, f'from "{loader_mjs.as_uri()}";')
             wf_copy = home / "wf_under_test.mjs"
             wf_copy.write_text(wf_src, encoding="utf-8")
             harness_mjs.write_text(
@@ -2480,6 +2481,41 @@ sys.exit(1 if action == os.environ['SCENARIO'] else 0)
                         self.assertEqual(re.findall(r"^CALLED:(\w+)", proc.stderr, re.M), calls, proc.stderr)
                         self.assertEqual(proc.stdout.splitlines(), ["INSTALLED"] if success else [], proc.stderr)
                         self.assertEqual(proc.returncode == 0, success, proc.stderr)
+
+    def test_editorial_contract_and_clean_handoff(self):
+        core = REPO_ROOT / "core"
+        # Never put private vocabulary in the portable test. Pack names are known
+        # locally; a release caller can also supply site-specific terms.
+        packs = REPO_ROOT / "packs"
+        private_terms = {p.name.casefold() for p in [*packs.iterdir(), *packs.glob("*/skills/*")] if p.is_dir()}
+        private_terms.update(os.environ.get("AGENT_OS_PRIVATE_TERMS", "").casefold().split())
+        for path in [core / "AGENTS.md", core / "copilot-instructions-snippet.md",
+                     *core.glob("agents/*.md"), *core.glob("skills/*/*.md")]:
+            text = path.read_text(encoding="utf-8").casefold()
+            self.assertFalse(any(term in text for term in private_terms), path)
+        for path in ("AGENTS.md", "copilot-instructions-snippet.md", "agents/editorial-designer.agent.md"):
+            text = (core / path).read_text(encoding="utf-8").lower()
+            for term in ("clean-context", "reader", "intended action", "required facts",
+                         "authorized commitments", "reader-action filter", "never invent commitments"):
+                self.assertIn(term, text, path)
+        agent = (core / "agents/editorial-designer.agent.md").read_text(encoding="utf-8")
+        for term in ("rejected draft", "Omit the debugging transcript", "2–4 line pings"):
+            self.assertIn(term, agent)
+        review = (core / "skills/human-grade-engineering/editorial-review.md").read_text(encoding="utf-8")
+        for term in ("Reader-action filter", "No invented commitments", "PR description or logs",
+                     "ownership questions to the owner", "AI draft -> human sent + why"):
+            self.assertIn(term, review)
+        for text in (agent, review):
+            for term in ("~/.agent-os/voice.md", "on demand", "never require or auto-create"):
+                self.assertIn(term, text)
+        self.assertIn("State each point once", review)
+        self.assertIn("State each fact once", agent)
+        for text in (review, agent):
+            self.assertIn("Match taste", text)
+        fact_pass = review.split("**Fact pass:**", 1)[1].split("**Editorial pass:**", 1)[0]
+        for text in (fact_pass, agent):
+            self.assertIn("official product/architecture names", text)
+            self.assertIn("cross-check every prose number against its table", text)
 
     def test_contract_retains_escalation_and_surface_claim_is_qualified(self):
         for path in ("core/AGENTS.md", "core/copilot-instructions-snippet.md"):
