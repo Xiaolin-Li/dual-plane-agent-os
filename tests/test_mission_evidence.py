@@ -406,7 +406,7 @@ class TestMissionEvidence(unittest.TestCase):
         for status, link, expected in (("blocked", None, "incomplete"), ("completed", None, "incomplete"),
                                        ("completed", "0" * 64, "stale"), ("completed", approved, "completed")):
             def child(cmd, **kwargs):
-                self.assertEqual(Path(kwargs["cwd"]), self.root)
+                self.assertEqual(Path(kwargs["cwd"]), self.root.resolve(strict=True))
                 self.assertIn(f'"brief_sha256": "{approved}"', cmd[2])
                 self.write("receipt", {**self.receipt, "status": status, **({"brief_sha256": link} if link else {})})
                 return subprocess.CompletedProcess(cmd, 0)
