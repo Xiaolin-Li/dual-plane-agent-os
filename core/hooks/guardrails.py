@@ -13,13 +13,14 @@ import time
 
 ANCHOR = ("[agent-os post-compaction anchor] Before editing or starting another loop:\n"
           "(1) re-read the active living spec or 1-page SPINE.md;\n"
-          "(2) isolate open-ended or bulk read/telemetry/log/search sweeps in source-scout and multi-file build/test loops in #2 deep-builder;\n"
+          "(2) recheck changed assumptions; keep dependent steps together. Use source-scout or #2 deep-builder for separable work;\n"
           "(3) when shifting tracks across terminals, write a 1-page spine outside git repos (repo/worktree, expected commit SHA, verified state and next step) "
           "and give one short line: `chief -i 'Read <abs-path> and check HEAD before taking the next step.'`.")
 BRAKE = ("Short-interval recurring schedule (<=15m) replays full session context every tick. For PRs/CI/builds prefer "
          "event-driven polling (watch_delta.py, async shell, or PR watch tools), or approve if you explicitly want a recurring reminder.")
 HOOKS = {"preCompact": ("pre-compact", None), "userPromptSubmitted": ("user-prompt", None),
-         "preToolUse": ("pre-tool", "manage_schedule"), "postToolUse": ("post-tool", "edit|apply_patch|task")}
+         "preToolUse": ("pre-tool", "manage_schedule|sql"), "postToolUse": ("post-tool", "edit|apply_patch|task|sql"),
+         "agentStop": ("agent-stop", None)}
 EVENTS = {**{k.lower(): v[0] for k, v in HOOKS.items()}, "userpromptsubmit": "user-prompt"}
 UNITS = {"s": 1, "sec": 1, "m": 60, "min": 60, "h": 3600, "hr": 3600, "d": 86400, "day": 86400}
 
@@ -372,9 +373,8 @@ def context_notice(stage, pct, inp, lim, is_builder=False, tool_tokens=None):
     if stage == 60:
         advice = ("Keep context lean: prefer targeted reads/commands over dumping large raw logs, and checkpoint verified progress to disk."
                   if is_builder else
-                  "#1 keeps 1–2 bounded lookups of known size. Send open-ended or bulk read/telemetry/log/search sweeps "
-                  "to source-scout (one question, one stop condition, findings + locators only) "
-                  "and multi-file build/test loops to #2 deep-builder.")
+                  "Checkpoint the decision, evidence and first unproven dependency. Aggregate large results; "
+                  "use source-scout for independent discovery. Keep a continuous trace together.")
         return f"[agent-os context budget] {sample}. {advice}{profile_note}"
     restart = " for a clean restart." if is_builder else ": `chief -i 'Read <abs-path> and check HEAD before taking the next step.'`."
     return (f"[agent-os context handoff] {sample}. For a same-environment reset, prefer session_artifacts "
@@ -548,10 +548,48 @@ def prompt_notice(state, events, count, flag_data):
         return _budget_from_delta(state, events, delta, stage, note)
 
 
+STEERING = ("[agent-os] Work was open before this message. Check the original request and current scope. "
+            "A pause or change takes precedence; a side question leaves the result owed. "
+            "Previous work is context, not authorization.")
+RECONCILE = ("[agent-os] The active outcome changed or closed. Before concluding, compare what the user "
+             "asked for with what they can use now. Preserve unfinished results unless superseded. "
+             "Honor pauses and approval boundaries.")
+RECHECK = ("Agent OS checkpoint, not new authorization. Compare the original request and latest changes "
+           "with the actual result and active session SQL work. Continue only work still authorized and ready. "
+           "Honor stops and approvals. If finished or blocked, record that and stop. Check uncertain effects before retrying.")
+
+
+def ready_fingerprints(database):
+    """Map each active step to its outcome. Store only digests in hook state."""
+    import sqlite3
+    from contextlib import closing
+    if not database.is_file():
+        return {}
+    try:
+        with closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            active = []
+            if "agent_os_work" in tables:
+                row = db.execute("SELECT outcome, next_step FROM agent_os_work WHERE rowid=1").fetchone()
+                if row and all(isinstance(value, str) and value.strip() for value in row):
+                    active.append(row)
+            if "todos" in tables:
+                active.extend(db.execute("SELECT id, title, description FROM todos WHERE status='in_progress'"))
+
+            def fingerprint(fields):
+                return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+            # The final column (description or next_step) can change without replacing the goal.
+            return {fingerprint(row): fingerprint(row[:-1]) for row in active}
+    except sqlite3.Error:
+        return None
+
+
 def handle(event, ev, root):
     name = str(ev.get("toolName") or ev.get("tool_name") or "").lower()
     args = tool_args(ev.get("toolArgs", ev.get("tool_input")))
-    if event == "pre-tool":
+    if event == "pre-tool" and name != "sql":
         if name == "manage_schedule" and short_create(args):
             return hook_output(ev, "PreToolUse", permissionDecision="ask", permissionDecisionReason=BRAKE)
         return
@@ -562,10 +600,20 @@ def handle(event, ev, root):
         return
     flag, path = root / f"compacted-{sid}.flag", root / f"session-{sid}.json"
     cp = Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot").expanduser()
-    if event in ("pre-compact", "user-prompt"):
+    database = cp / "session-state" / sid / "session.db"
+    work_call = name == "sql" and event in ("pre-tool", "post-tool")
+    if work_call:
+        call_id = ev.get("toolCallId")
+        if (os.environ.get("AGENT_OS_ROLE") == "builder" or not isinstance(call_id, str) or not call_id
+                or not re.search(r"\b(?:agent_os_work|todos)\b", str(args.get("query", "")), re.I)):
+            return
+    elif event == "agent-stop":
+        if os.environ.get("AGENT_OS_ROLE") == "builder" or not path.is_file():
+            return
+    elif event in ("pre-compact", "user-prompt"):
         workspace = cp / "session-state" / sid / "workspace.yaml"
         events = workspace.with_name("events.jsonl")
-        if event == "user-prompt" and not workspace.is_file() and not flag.is_file() and not events.is_file():
+        if event == "user-prompt" and not any(p.is_file() for p in (workspace, flag, events, path)):
             return
     elif event == "post-tool":
         if os.environ.get("AGENT_OS_ROLE") == "builder":
@@ -591,10 +639,42 @@ def handle(event, ev, root):
         state = read_state(path)
         note = None
         had_flag = False
-        if event == "user-prompt":
+        if work_call:
+            if event == "pre-tool":
+                state["work_call"] = {"id": call_id, "before": ready_fingerprints(database)}
+            else:
+                call = state.get("work_call")
+                if not isinstance(call, dict) or call.get("id") != call_id:
+                    return
+                del state["work_call"]
+                before = call.get("before")
+                after = ready_fingerprints(database)
+                result = ev.get("toolResult")
+                armed = set(state.pop("work_armed", [])) & set(after or [])
+                if (after is not None and isinstance(before, dict) and isinstance(result, dict)
+                        and result.get("resultType") == "success"):
+                    armed.update(set(after) - set(before))
+                    if set(before.values()) - set(after.values()):
+                        note = RECONCILE
+                if armed:
+                    state["work_armed"] = sorted(armed)
+        elif event == "agent-stop":
+            armed = state.pop("work_armed", None)
+            if not state.pop("work_call", None) and not armed:
+                return
+            if (armed and ev.get("stopReason") == "end_turn" and
+                    ev.get("stop_hook_active", ev.get("stopHookActive")) is False and
+                    set(armed).intersection(ready_fingerprints(database) or [])):
+                note = RECHECK
+        elif event == "user-prompt":
             orig_state = json.dumps(state, sort_keys=True)
+            state.pop("work_call", None)
+            state.pop("work_armed", None)
             had_flag = flag.is_file()
             note = prompt_notice(state, events, summary_count(workspace), read_state(flag) if had_flag else None)
+            # Surface the open commitment, but never carry stop permission across user input.
+            if os.environ.get("AGENT_OS_ROLE") != "builder" and ready_fingerprints(database):
+                note = f"{STEERING}\n{note}" if note else STEERING
             if json.dumps(state, sort_keys=True) == orig_state:
                 if had_flag:
                     flag.unlink(missing_ok=True)
@@ -627,6 +707,8 @@ def handle(event, ev, root):
             flag.unlink(missing_ok=True)
         prune(root, cp)
         if note:
+            if event == "agent-stop":
+                return {"decision": "block", "reason": note}
             return hook_output(ev, "UserPromptSubmit" if event == "user-prompt" else "PostToolUse", additionalContext=note)
 
 

@@ -1,0 +1,165 @@
+import copy
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "core/bin"))
+import decision_view
+import set_models
+
+
+class TestDecisionView(unittest.TestCase):
+    def setUp(self):
+        self.doc = copy.deepcopy(decision_view.EXAMPLE)
+        self.now = datetime(2026, 1, 15, tzinfo=timezone.utc)
+        self.checks = self.doc["checks"]
+
+    def states(self):
+        view = decision_view.project(self.doc, self.now)
+        return {row["id"]: row["state"] for row in view["checks"]}, view["next"]
+
+    def test_only_the_first_unmet_conditions_are_actionable(self):
+        self.checks.reverse()
+        states, actions = self.states()
+        self.assertEqual(states, dict(write="met", read="open", restore="open", retire="waiting"))
+        self.assertCountEqual(actions, [self.checks[1]["next"], self.checks[2]["next"]])
+
+    def test_refresh_invalidates_dependents_without_blocking_a_parallel_branch(self):
+        for item in self.checks[1:]:
+            item["evidence"] = self.checks[0]["evidence"].copy()
+        self.assertEqual(self.states()[1], [])
+        self.checks[0]["evidence"]["observed_at"] = "2026-01-13T10:30:00+02:00"
+        self.assertEqual(self.states()[0], dict(write="met", read="stale", restore="met", retire="waiting"))
+        self.checks[0]["evidence"]["valid_until"] = "2026-01-15T00:00:00Z"
+        self.assertEqual(self.states()[0], dict(write="stale", read="waiting", restore="met", retire="waiting"))
+
+    def test_failed_check_is_not_missing_and_evidence_cannot_cross_targets(self):
+        proof = self.checks[0]["evidence"]
+        proof["result"] = "failed"
+        self.assertEqual(self.states()[0]["write"], "failed")
+        proof.update(result="met", target="old")
+        self.assertEqual(self.states()[0]["write"], "stale")
+        page = decision_view.render(self.doc, decision_view.project(self.doc, self.now))
+        self.assertIn("Recommendation withheld", page)
+        self.assertNotIn(self.doc["recommendation"], page)
+        proof["observed_at"] = "2026-01-20T00:00:00Z"
+        with self.assertRaises(ValueError):
+            self.states()
+
+    def test_invalid_dependencies_and_unattributed_success_are_rejected(self):
+        for change in ({"needs": ["retire"]}, {"needs": ["missing"]}, {"id": "read"},
+                       {"evidence": {"result": "met"}}, {"state": "met"}):
+            doc = copy.deepcopy(self.doc)
+            doc["checks"][0].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                decision_view.project(doc, self.now)
+
+    def test_a_waiting_branch_keeps_its_observed_failure_visible(self):
+        self.checks[1]["evidence"] = dict(self.checks[0].pop("evidence"), result="failed")
+        view = decision_view.project(self.doc, self.now)
+        child = next(r for r in view["checks"] if r["id"] == "read")
+        self.assertEqual((child["state"], child["observed_result"]), ("waiting", "failed"))
+        self.assertNotIn(self.checks[1]["next"], view["next"])
+        self.assertIn('Recorded observation: <b class="failed">Failed', decision_view.render(self.doc, view))
+
+    def test_revision_change_not_observation_order_controls_pinned_dependencies(self):
+        source = self.checks[0]["evidence"]
+        source["revision"] = "writer:A"
+        self.checks[1]["evidence"] = dict(source, inputs={"write": "writer:A"})
+        source["observed_at"] = "2026-01-12T09:00:00Z"
+        self.assertEqual(self.states()[0]["read"], "met")
+        source.update(revision="writer:B", observed_at="2026-01-09T09:00:00Z")
+        self.assertEqual(self.states()[0]["read"], "stale")
+        self.checks[1]["evidence"].pop("inputs")
+        self.assertEqual(self.states()[0]["read"], "stale")
+        self.checks[1]["evidence"]["inputs"] = {"write": "writer:B", "other": "x"}
+        with self.assertRaisesRegex(ValueError, "direct prerequisites"):
+            self.states()
+
+    def test_unrelated_check_keeps_its_own_target_and_cannot_revive_a_stale_claim(self):
+        self.checks[2].update(target="archive", evidence=dict(self.checks[0]["evidence"], target="archive"))
+        self.doc["target"] = "new release"
+        self.assertEqual(self.states()[0]["restore"], "met")
+        self.assertIsNone(decision_view.project(self.doc, self.now)["recommendation"])
+        self.doc["recommend_when"] = {"missing": "met"}
+        with self.assertRaisesRegex(ValueError, "recommend_when"):
+            self.states()
+
+    def test_crossing_the_decision_boundary_hides_both_advice_and_rationale(self):
+        self.doc.pop("recommend_when")
+        self.doc.update(recommendation="Retire now.", why="All readers passed.")
+        for item in self.checks[1:]:
+            item["evidence"] = self.checks[0]["evidence"].copy()
+        self.assertEqual(decision_view.project(self.doc, self.now)["recommendation"], "Retire now.")
+        self.checks[1]["evidence"]["result"] = "failed"
+        view = decision_view.project(self.doc, self.now)
+        self.assertIsNone(view["recommendation"])
+        page = decision_view.render(self.doc, view)
+        self.assertNotIn("Retire now.", page)
+        self.assertNotIn("All readers passed.", page)
+        self.assertIn("Reader compatibility: Failed", page)
+        self.doc.update(recommendation="Keep the old format.", why="The oldest reader failed.",
+                        recommend_when={"read": "failed"})
+        self.assertEqual(decision_view.project(self.doc, self.now)["recommendation"], "Keep the old format.")
+        self.checks[1]["evidence"]["result"] = "met"
+        updated = decision_view.project(self.doc, self.now)
+        self.assertIsNone(updated["recommendation"])
+        self.assertNotIn("All listed conditions are met", decision_view.render(self.doc, updated))
+
+    def test_neutral_html_keeps_evidence_behind_the_decision(self):
+        self.doc["lang"] = "zh"
+        self.checks[0]["evidence"]["source"] = "<em>run-7</em>"
+        html = decision_view.render(self.doc, decision_view.project(self.doc, self.now))
+        self.assertNotIn("<em>run-7", html)
+        self.assertLess(html.index(self.doc["recommendation"]), html.index("<details>"))
+        self.assertLess(html.index("<details>"), html.index("&lt;em&gt;run-7"))
+
+
+class TestAdoption(unittest.TestCase):
+    def test_only_complete_shipped_routes_lose_generic_pins(self):
+        preset = json.loads((ROOT / "core/models.default.json").read_text())
+        v2 = json.loads((ROOT / "tests/fixtures/v2.2/split-eng.json").read_text())
+        for name in ("editorial-designer", "general-purpose"):
+            v2["subagents"]["agents"][name].update(model="gemini-4-neon", effortLevel="high")
+        with tempfile.TemporaryDirectory() as home:
+            settings = Path(home) / "settings.json"
+            for custom in (False, True):
+                before = copy.deepcopy(v2)
+                if custom:
+                    before["subagents"]["agents"]["explore"]["model"] = "inherit"
+                settings.write_text(json.dumps(before))
+                set_models.apply_preset(settings, preset, adopt_legacy=True)
+                actual = json.loads(settings.read_text())["subagents"]["agents"]
+                expected = before if custom else preset
+                self.assertEqual(actual, expected["subagents"]["agents"])
+                status = set_models.detect_status(settings, set_models.discover_presets())
+                self.assertEqual(status["active_preset"], "custom" if custom else "balanced")
+                if custom:
+                    self.assertIn("explore.model=inherit", " ".join(status["diffs_from_closest"]))
+                self.assertFalse(set_models.apply_preset(settings, preset, adopt_legacy=True)[0])
+
+    def test_effective_chief_uses_settings_and_environment_without_rewriting_them(self):
+        with patch.dict(os.environ, AGENT_OS_PRINCIPAL_MODEL=""):
+            self.assertEqual(set_models.chief_defaults({"model": "user-choice"})["model"], "user-choice")
+            os.environ["AGENT_OS_PRINCIPAL_MODEL"] = "temporary"
+            self.assertEqual(set_models.chief_defaults({"model": "user-choice"})["model"], "temporary")
+
+    def test_invalid_settings_do_not_replace_an_existing_installation(self):
+        with tempfile.TemporaryDirectory() as home:
+            cp = Path(home) / ".copilot"
+            role = cp / "agents/deep-builder.agent.md"
+            role.parent.mkdir(parents=True)
+            role.write_text("local role")
+            (cp / "settings.json").write_text("{invalid")
+            result = subprocess.run([sys.executable, "-B", ROOT / "scripts/install_payload.py",
+                                     "--target-home", home, "--copilot-home", cp], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(role.read_text(), "local role")
+            self.assertFalse((cp / "hooks").exists())

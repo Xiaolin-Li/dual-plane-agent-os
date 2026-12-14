@@ -135,7 +135,7 @@
 <body>
 <div class="wrap">
   <div class="topbar">
-    <div class="brand">Dual-Plane Agent OS · v2.5.3</div>
+    <div class="brand">Dual-Plane Agent OS · v3 preview</div>
     <nav class="topnav" aria-label="Handbook navigation">
       <a href="#why">Why It Works</a>
       <a href="#architecture">Architecture</a>
@@ -149,42 +149,42 @@
 
   <header class="hero" id="why">
     <div class="pills">
-      <span class="pill pill-p1">Cross-Frontier Capability Routing</span>
+      <span class="pill pill-p1">Judgment + Evidence</span>
       <span class="pill pill-p0">Zero-Dep Deterministic Verifiers</span>
       <span class="pill pill-p2">Copilot CLI · Claude Code · Codex</span>
       <span class="pill pill-p3">Linux · Cloud VM · macOS · Windows</span>
     </div>
-    <h1>Separate Taste &amp; Clarity from Deep Code Grind.<br>Verify Everything in Code Before It Reaches You.</h1>
+    <h1>Describe the result you want.<br>Keep the goal as the work changes.</h1>
     <p class="lead">
-      Dual-Plane Agent OS is a portable, harness-native architecture with zero background daemons and zero heavyweight middleware. Your interactive <strong>Principal (#1)</strong> session stays clean for framing, leverage discovery, synthesis, and plain-language presentation, while typed <strong>Specialists (#2)</strong> absorb multi-file execution and a <strong>Clean-Context Verifier (#3)</strong> grades raw artifacts with zero shared history.
+      Start <code>chief</code> in your workspace. Try: “Can we retire the old export format? Check what still depends on it. Don’t change production.” You should get a decision, the strongest evidence and what would change it.
     </p>
     <div class="pitch-strip">
       <div class="pitch-item">
-        <strong>1. Capability Routing Beats Monoculture</strong>
-        <span>Route each role to the frontier model best at that job via native <code>/subagents</code> or <code>models.default.json</code>—keeping writing taste separate from compiler grind.</span>
+        <strong>1. Follow the problem</strong>
+        <span>Keep a continuous investigation together. Split independent searches or isolated changes when the handoff earns its cost.</span>
       </div>
       <div class="pitch-item">
-        <strong>2. Inverse Trust Pyramid</strong>
-        <span>Catch broken links, layout bugs, wide PR diffs, secret leaks, and zero-delta spin loops with stdlib Python scripts before spending human review time.</span>
+        <strong>2. Test the decision</strong>
+        <span>Find the cheapest counterexample. Verify the final result on the right target before relying on an earlier success.</span>
       </div>
       <div class="pitch-item">
-        <strong>3. Core + Pluggable Packs</strong>
-        <span>Fresh installs deploy Core only: four agents, a writing skill, Plane-0 tools and contracts, launchers, presets, instructions and session guardrails. The workflow, cockpit, spawner and continuation hook are opt-in.</span>
+        <strong>3. Check the result</strong>
+        <span>Open the actual output with the oldest supported reader. A passing build can miss a dropped field. Keep that distinction in the final recommendation.</span>
       </div>
     </div>
   </header>
 
   <section id="architecture">
-    <h2>1. Four-Layer Architecture &amp; 3-Tier Escalation</h2>
+    <h2>1. How the two planes work together</h2>
     <div class="diagram">
-      <svg viewBox="0 0 880 340" width="100%" role="img" aria-label="Dual-Plane Agent OS four-layer diagram">
+      <svg viewBox="0 0 880 340" width="100%" role="img" aria-label="A decision owner supported by optional specialists and evidence checks">
         <rect x="20" y="14" width="840" height="74" rx="10" fill="#EEF2FF" stroke="#3730A3" stroke-width="1.8"/>
-        <text x="38" y="37" font-size="12.5" font-weight="700" fill="#3730A3">PLANE 1 · PRINCIPAL (#1 — Interactive Session · Synthesis &amp; Taste Frontier Model)</text>
+        <text x="38" y="37" font-size="12.5" font-weight="700" fill="#3730A3">JUDGMENT · The interactive session owns the outcome</text>
         <text x="38" y="58" font-size="12" fill="#18181B">Frames goals &amp; non-goals · Chases missing sources/tools · Picks execution tier · Owns final plain-language taste &amp; acceptance</text>
-        <text x="38" y="76" font-size="11" fill="#4B5563">Context stays clean: never burns 60 turns inside compiler or log-retry noise.</text>
+        <text x="38" y="76" font-size="11" fill="#4B5563">Trace the first missing proof. Continue independent work. Recheck changed premises on handoff.</text>
 
         <rect x="20" y="104" width="840" height="92" rx="10" fill="#EFF6FF" stroke="#1D4ED8" stroke-width="1.8"/>
-        <text x="38" y="126" font-size="12.5" font-weight="700" fill="#1D4ED8">PLANE 2 · FOUR PORTABLE PERSONAL AGENTS (~/.copilot/agents/ &amp; ~/.claude/agents/)</text>
+        <text x="38" y="126" font-size="12.5" font-weight="700" fill="#1D4ED8">OPTIONAL HELP · Choose by task structure, not by file count</text>
         <rect x="38" y="138" width="190" height="46" rx="7" fill="#FFFFFF" stroke="#BFDBFE"/>
         <text x="133" y="157" text-anchor="middle" font-size="12" font-weight="700" fill="#1E40AF">source-scout</text>
         <text x="133" y="174" text-anchor="middle" font-size="10.5" fill="#4B5563">Read-only parallel recon</text>
@@ -202,15 +202,15 @@
         <text x="750" y="174" text-anchor="middle" font-size="10.5" fill="#7C2D12">Human-grade prose &amp; HTML</text>
 
         <rect x="20" y="212" width="430" height="110" rx="10" fill="#ECFDF5" stroke="#047857" stroke-width="1.8"/>
-        <text x="38" y="234" font-size="12.5" font-weight="700" fill="#047857">PLANE 0 · DETERMINISTIC VERIFIERS (Stdlib Python)</text>
+        <text x="38" y="234" font-size="12.5" font-weight="700" fill="#047857">EVIDENCE · Target, dependencies and verification</text>
         <text x="38" y="255" font-size="11.8" fill="#065F46">• verify_html.py — static + Playwright DOM/JS/overflow/shots</text>
         <text x="38" y="274" font-size="11.8" fill="#065F46">• verify_pr_scope.py — diff spread, secret scan, test receipt</text>
-        <text x="38" y="293" font-size="11.8" fill="#065F46">• watch_delta.py — zero-token wake ONLY on state change</text>
-        <text x="38" y="312" font-size="11.8" fill="#065F46">• check_artifact.py — 3-file contract &amp; anti-spin delta</text>
+        <text x="38" y="293" font-size="11.8" fill="#065F46">• decision_view.py — next actions and dependencies</text>
+        <text x="38" y="312" font-size="11.8" fill="#065F46">• check_artifact.py — check coverage and evidence identity</text>
 
         <rect x="468" y="212" width="392" height="110" rx="10" fill="#FFF7ED" stroke="#9A3412" stroke-width="1.8"/>
-        <text x="486" y="234" font-size="12.5" font-weight="700" fill="#9A3412">PLANE 3 · OPTIONAL EXTENSIONS (--with-optional)</text>
-        <text x="486" y="255" font-size="11.8" fill="#7C2D12">• Core default: native subagents</text>
+        <text x="486" y="234" font-size="12.5" font-weight="700" fill="#9A3412">OPTIONAL EXTENSIONS (--with-optional)</text>
+        <text x="486" y="255" font-size="11.8" fill="#7C2D12">• Core works independently of these tools.</text>
         <text x="486" y="274" font-size="11.8" fill="#7C2D12">• Optional workflow: dual-plane-mission</text>
         <text x="486" y="293" font-size="11.8" fill="#7C2D12">• Optional spawner: spawn_worker.py (also via --pack vm-ops)</text>
         <text x="486" y="312" font-size="11.8" fill="#7C2D12">• Optional cockpit.py board &amp; continuation_gate.py stop hook</text>
@@ -219,26 +219,27 @@
 
     <div class="grid-4">
       <div class="card b-p1">
-        <div class="card-h">Whole-System Check Over Patching</div>
-        <p>When new criticism arrives, check whole-system invariants and delete redundant structures instead of stacking symptom patches.</p>
+        <div class="card-h">Original request</div>
+        <p>If the user asks about a schedule mid-investigation, answer and continue. If they ask to pause, stop. If they change the objective, reassess the remaining work.</p>
       </div>
       <div class="card b-p2">
-        <div class="card-h">Single-Brain Ownership</div>
-        <p>Keep durable judgment under one accountable brain—never maintain parallel tool-less reasoning clones alongside a live agent. Keep writes single-threaded per repo or use separate worktrees.</p>
+        <div class="card-h">Independent discovery</div>
+        <p>Follow one causal chain directly. If the support list and actual reader behavior come from different sources, investigate them in parallel and reconcile the difference.</p>
       </div>
       <div class="card b-p0">
-        <div class="card-h">Zero-History Critic &amp; Rendered Gate</div>
-        <p><code>clean-verifier</code> audits raw artifacts with zero shared history; before delivering material HTML/cards/UIs, inspect the rendered end-user view for hierarchy and insight density.</p>
+        <div class="card-h">Independent challenge</div>
+        <p>Ask a reviewer what could fail even when every declared check passes. Give them the original goal and the exact version, without the proposed verdict.</p>
       </div>
       <div class="card b-p3">
-        <div class="card-h">Zero Idle Spin</div>
-        <p>Run <code>watch_delta.py</code> and wake an agent only when external state changes, avoiding blind fixed-interval polling.</p>
+        <div class="card-h">Current evidence</div>
+        <p>If a new export arrives, recheck compatibility. Keep a separate recovery result when its inputs are unchanged. Reconsider advice that depended on the old export.</p>
       </div>
     </div>
   </section>
 
   <section id="install">
     <h2>2. Install or Update in One Prompt (For AI Agents)</h2>
+    <p><strong>Have an archive?</strong> Extract it and run <code>python install.py --adopt-legacy</code> from the extracted directory (<code>python3</code> on POSIX). Use the repository instructions below only for a checkout.</p>
     <p>Clone the repository for a fresh install. For an update, stop on a dirty checkout or a failed <code>git pull --ff-only</code>. From the clean checkout, run <code>python install.py --adopt-legacy</code>.</p>
     <div data-tabs>
       <div class="tab-bar" role="tablist">
@@ -289,7 +290,8 @@ fi</code></pre>
       <div class="tab-panel" id="i-test">
         <p><code>install.py</code> runs the full verification suite automatically, or invoke it manually anytime:</p>
 <pre><code>python3 -m unittest discover -s tests -v</code></pre>
-        <p>Both presets default to <code>long_context</code>. With <code>balanced</code> (default), the Principal uses Gemini xhigh; general-purpose and editorial use Gemini high; builder and critics use Astra xhigh; task uses Astra high; scout and explore use Sol high and medium. <code>gemini-forward</code> moves builder, task and scouts to Gemini; critics stay on Astra.</p>
+        <p><code>chief</code> falls back to GPT-6.3 Astra xhigh with long context. Use <code>chief --reasoning-effort max</code> for one launch. The launchers grant all tools, paths and URLs via <code>--yolo</code>. Use the host directly for another permission mode.</p>
+        <p>Specialist presets leave general-purpose, task and explore to the host unless configured. <code>balanced</code> uses Sol for discovery, Astra for engineering and review, Gemini for editorial. <code>gemini-forward</code> moves discovery and implementation to Gemini.</p>
       </div>
     </div>
     <p>Fresh installs and untouched <code>legacy (...)</code> presets adopt <code>balanced</code>; custom routing, including <code>inherit</code>, stays in place. Use <code>--sync-models</code> only to overwrite routing. Check the result with <code>agent-os-preset</code>.</p>
@@ -302,6 +304,7 @@ fi</code></pre>
 
   <section id="daily">
     <h2>3. Daily Operating Playbook</h2>
+    <p>For a sparse handoff, ask the agent to find the original request and subsequent decisions. If the index lags, <code>agent-os-doctor --requests SESSION_ID</code> shows short local excerpts with source lines. Page with <code>--from-request N</code>. Keep those excerpts private; history supplies context, not permission.</p>
     <div class="table-wrap">
       <table>
         <thead>
@@ -315,12 +318,17 @@ fi</code></pre>
           <tr>
             <td><strong>New investigation, design, or communication task</strong></td>
             <td>Start your interactive Principal session and state the outcome.</td>
-            <td>#1 runs 1–2 bounded lookups when output size is known upfront. Send open-ended exploration or bulk telemetry/log/code sweeps to <code>source-scout</code>: one question, one stop condition, findings + locators only. For multi-file build/test loops, hand <code>deep-builder</code> verified <code>file:line</code> locators, invariants, and verification commands. Reserve <code>.work/receipt.json</code> for the builder.</td>
+            <td>Keep the causal chain together. Parallelize independent evidence gathering; hand off isolated work with a target and acceptance test. Keep raw configuration and operator steps behind the decision.</td>
+          </tr>
+          <tr>
+            <td><strong>Branching project decision</strong></td>
+            <td>Ask what is blocked, what can proceed now and what would change the recommendation.</td>
+            <td><code>decision_view.py --example</code> shows a snapshot. Use <code>recommend_when</code> to name the check states supporting the advice; otherwise every check must be met. A changed condition hides the old recommendation. Use <code>decision_view.py INPUT --html OUTPUT</code> to rebuild.</td>
           </tr>
           <tr>
             <td><strong>Optional resumable pipeline</strong></td>
             <td>Ask the Principal to run <code>dual-plane-mission</code> via <code>/workflows</code>, or pass a JSON file <code>{"goal":"Verify the release","workDir":"."}</code> with <code>copilot workflow run dual-plane-mission --args '@args.json'</code>.</td>
-            <td>Executes <code>Scout → Frame → Build → Verify → Present</code> with durable journaling and a hard 2-pass verification cap.</td>
+            <td>Executes <code>Scout → Frame → Build → Verify → Present</code> with durable journaling and at most two reviews. A missing final report or changed required file prevents a successful handoff.</td>
           </tr>
           <tr>
             <td><strong>Optional detached worktree/VM job</strong></td>
@@ -338,9 +346,9 @@ fi</code></pre>
   </section>
 
   <section id="continuation">
-    <h2>4. Autonomous Continuation Without Spin</h2>
+    <h2>4. Keep working or wait?</h2>
     <p>
-      Stopping early before authorized work finishes and spinning 100+ idle turns on a blind hourly timer share one root cause: missing deterministic exit criteria. Match the continuation mechanism to the wait type:
+      Track the result independently of the next step. Continue authorized work while it is ready. Stop on an explicit pause, a completed assignment, or a dependency that really needs someone else.
     </p>
     <div class="table-wrap">
       <table>
@@ -354,8 +362,8 @@ fi</code></pre>
         <tbody>
           <tr>
             <td><strong>Authorized multi-milestone session</strong></td>
-            <td>Continuous todo execution + <code>/autopilot</code> (<code>Shift+Tab</code>) with optional <code>--max-ai-credits</code></td>
-            <td>Drives straight through ready work without manual "Continue" nudges; pauses cleanly when genuine ambiguity requires human input.</td>
+            <td>Ordinary <code>chief</code> with session SQL and managed hooks</td>
+            <td>On a change of goal or closure the agent rechecks the outcome. New input retires the previous trigger. An active step recorded or updated in the current request can prompt one extra turn at normal exit, which may cost credits. Work that was never recorded or was already marked done can be missed.</td>
           </tr>
           <tr>
             <td><strong>Repeatable multi-stage build &amp; verify</strong></td>
@@ -365,7 +373,7 @@ fi</code></pre>
           <tr>
             <td><strong>Waiting on external state (CI, PRs, deploys)</strong></td>
             <td>Zero-token <code>watch_delta.py</code> (+ <code>packs/vm-ops/run_background.sh</code>)</td>
-            <td>Spends <strong>0 model tokens</strong> while nothing changes; wakes a worker only when the external output fingerprint flips.</td>
+            <td>The probe compares command output without a model. Arrange and verify a separate wakeup if work must resume after a change.</td>
           </tr>
           <tr>
             <td><strong>Strict test-driven sprint backstop</strong></td>
@@ -379,13 +387,13 @@ fi</code></pre>
 
   <section id="migrate">
     <h2>5. Migrating Active Long-Running Sessions</h2>
-    <p>Installing Dual-Plane Agent OS leaves running terminal sessions untouched. Transition active work cleanly based on session age:</p>
+    <p>Older sessions can retain earlier instructions. Check what changed before relying on an existing handoff.</p>
     <div class="grid-2">
       <div class="card b-p1">
-        <div class="card-h">Option A: Hot-Switch an Active Short Session (&lt;50 turns)</div>
+        <div class="card-h">Option A: Keep the current conversation</div>
         <ol>
           <li>Use <code>/model</code> inside the active session if you want to switch the main turn to your Principal model.</li>
-          <li>On next <code>--resume</code>, the newly installed <code>~/.copilot/agents/</code> and <code>/subagents</code> routing activate automatically.</li>
+          <li>For a clean comparison after an upgrade, start a fresh terminal and check the session’s actual model and available tools.</li>
         </ol>
       </div>
       <div class="card b-p0">
@@ -401,6 +409,7 @@ fi</code></pre>
 
   <section id="verifiers">
     <h2>6. Plane-0 Verifiers &amp; Cockpit Command Reference</h2>
+    <p>For a file handoff, list the promised relative paths in <code>brief.required_files</code> and <code>receipt.deliverables</code>. Record their final bytes as <code>receipt.file_hashes</code>, a list of <code>{path, sha256}</code> entries. Bind the receipt to the brief and the review to the receipt by SHA-256. <code>checked_files</code> reports current matches. If empty, only the records were checked. A file match alone does not establish usability.</p>
     <div class="callout">
       Static checks need only Python 3 stdlib. Missing targets are errors; local raw <code>.md</code> links produce one warning per page. <code>--render</code> reuses one Chromium browser across files and checks desktop and mobile paint even without screenshots. <code>--require-render</code> implies render. <code>--max-height</code> warns above 15000 desktop pixels by default (0 disables); <code>--strict-warnings</code> fails on warnings. Viewport captures are required when saving screenshots; a failed desktop full-page capture is a warning, not a cropped replacement.
     </div>
@@ -412,6 +421,7 @@ python3 ~/.agent-os/core/verifiers/verify_pr_scope.py --repo . --base origin/mai
 
 # 3. Validate 3-file Artifact Contract or detect zero-delta spin across rounds
 python3 ~/.agent-os/core/verifiers/check_artifact.py validate brief .work/brief.json
+python3 ~/.agent-os/core/verifiers/check_artifact.py status .work --json
 python3 ~/.agent-os/core/verifiers/check_artifact.py delta .work/receipt_r1.json .work/receipt_r2.json
 
 # 4. Zero-token event-gated delta probe (exit 0 = changed, exit 2 = unchanged)

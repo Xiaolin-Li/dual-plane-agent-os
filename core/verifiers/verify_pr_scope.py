@@ -8,11 +8,17 @@ missing test verification receipts. Exit 0 on pass, exit 1 on hard failure.
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import json
 import pathlib
 import re
 import subprocess
 import sys
+
+if __package__:
+    from . import check_artifact
+else:
+    import check_artifact
 
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("GitHub token", re.compile(r"\b(?:ghp|gho|ghu|ghs|github_pat)_[A-Za-z0-9_]{20,}\b")),
@@ -32,6 +38,23 @@ def _run_git(repo: pathlib.Path, args: list[str]) -> subprocess.CompletedProcess
         errors="replace",
         check=False,
     )
+
+
+def _committed_digest(commit: str, root: pathlib.Path, name: str) -> str:
+    # Use exact repository paths and blob bytes, independent of checkout filters and local edits.
+    path = pathlib.Path(name).as_posix()
+    entry = _run_git(root, ["--literal-pathspecs", "ls-tree", "-z", commit, "--", path])
+    if entry.returncode:
+        raise check_artifact.EvidenceProblem("failed", [f"Cannot inspect {path} at {commit}: {entry.stderr.strip()}"])
+    meta, _, actual = entry.stdout.partition("\t")
+    if actual != path + "\0" or not re.fullmatch(r"100(?:644|755) blob [0-9a-f]+", meta):
+        raise check_artifact.EvidenceProblem("missing", [f"No regular file {path} at {commit}"])
+    oid = meta.split()[-1]
+    with subprocess.Popen(["git", "-C", str(root), "cat-file", "blob", oid], stdout=subprocess.PIPE) as proc:
+        digest = check_artifact.hash_stream(proc.stdout)
+        if proc.wait():
+            raise check_artifact.EvidenceProblem("failed", [f"Cannot read {path} at {commit}"])
+    return digest
 
 
 def _added_lines(diff_text: str):
@@ -70,9 +93,14 @@ def verify_pr_scope(
             "warnings": [],
         }
 
+    head = None
     if base:
-        names_proc = _run_git(repo, ["diff", "--name-only", f"{base}...HEAD"])
-        diff_proc = _run_git(repo, ["diff", "--unified=0", f"{base}...HEAD"])
+        snapshot = _run_git(repo, ["rev-parse", "--verify", "HEAD^{commit}"])
+        if snapshot.returncode or not snapshot.stdout.strip():
+            return {"repo": str(repo), "passed": False, "errors": ["Cannot resolve the PR head."], "warnings": []}
+        head = snapshot.stdout.strip()
+        names_proc = _run_git(repo, ["diff", "--name-only", f"{base}...{head}"])
+        diff_proc = _run_git(repo, ["diff", "--unified=0", f"{base}...{head}"])
     else:
         names_proc = _run_git(repo, ["diff", "--name-only", "HEAD"])
         staged_proc = _run_git(repo, ["diff", "--cached", "--name-only"])
@@ -101,8 +129,8 @@ def verify_pr_scope(
         diff_proc = None
 
     if base:
-        if names_proc.returncode != 0:
-            errors.append(f"git diff against base '{base}' failed: {names_proc.stderr.strip()}")
+        if names_proc.returncode or diff_proc.returncode:
+            errors.append(f"git diff against base '{base}' failed: {(names_proc.stderr or diff_proc.stderr).strip()}")
             files = []
             diff_text = ""
         else:
@@ -131,26 +159,36 @@ def verify_pr_scope(
                     errors.append(f"Potential leak ({label}) detected in added diff line.")
 
     if receipt_path is not None:
-        if not receipt_path.exists():
-            errors.append(f"Required receipt not found: {receipt_path}")
+        top = _run_git(repo, ["rev-parse", "--show-toplevel"])
+        if top.returncode or not top.stdout.strip():
+            evidence = dict(accepted=False, state="missing", binding="none", limitations=[], checked_files=[],
+                            reasons=["Cannot determine the reviewed repository root."])
         else:
-            try:
-                rec = json.loads(receipt_path.read_text(encoding="utf-8"))
-                checks = rec.get("checks_executed", [])
-                passing = [c for c in checks if c.get("exit_code") == 0]
-                if not passing:
-                    errors.append("Receipt has no passing (exit_code=0) verification command.")
-            except Exception as exc:
-                errors.append(f"Invalid receipt JSON: {exc}")
+            root = pathlib.Path(top.stdout.rstrip("\r\n"))
+            work = root / ".work"
+            if not any(p.exists() or p.is_symlink() for p in (work / "brief.json", work / "receipt.json", work / "verdict.json")):
+                work = receipt_path.parent
+            evidence = check_artifact.evaluate_evidence(
+                work, receipt_path=receipt_path, allow_receipt_only=True, match_current_receipt=True,
+                expected_work_dir=root, file_digest=partial(_committed_digest, head) if head else None,
+            )
+        warnings.extend(evidence["limitations"])
+        if evidence["accepted"] and not evidence["checked_files"]:
+            warnings.append("Handoff records only: no required files were checked.")
+        if not evidence["accepted"]:
+            errors.append(f"Mission evidence ({evidence['state']}): {'; '.join(evidence['reasons'])}")
 
     return {
         "repo": str(repo),
         "base": base or "working-tree",
+        "head": head,
         "files_changed": len(files),
         "top_dirs": top_dirs,
         "passed": len(errors) == 0,
         "errors": errors,
         "warnings": warnings,
+        **({"evidence_state": evidence["state"], "evidence_binding": evidence["binding"],
+            "checked_files": evidence["checked_files"]} if receipt_path is not None else {}),
     }
 
 

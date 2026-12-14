@@ -18,6 +18,12 @@ import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
 
+CORE_DIR = pathlib.Path(__file__).resolve().parents[1]
+if CORE_DIR.name == "optional":
+    CORE_DIR = CORE_DIR.parent / "core"
+sys.path.insert(0, str(CORE_DIR / "verifiers"))
+import check_artifact  # noqa: E402
+
 SKIP_DIRS = {
     ".git",
     "node_modules",
@@ -85,10 +91,8 @@ def scan_workspace(
             ]
 
             if cur.name == ".work":
-                brief = _read_json_safe(cur / "brief.json")
-                receipt = _read_json_safe(cur / "receipt.json")
-                verdict = _read_json_safe(cur / "verdict.json")
-                if brief or receipt or verdict:
+                if {"brief.json", "receipt.json", "verdict.json"}.intersection(filenames):
+                    evidence = check_artifact.evaluate_evidence(cur)
                     mtime = max(
                         (
                             (cur / fn).stat().st_mtime
@@ -101,15 +105,12 @@ def scan_workspace(
                         {
                             "project": cur.parent.name,
                             "path": str(cur.parent),
-                            "mission_id": (brief or receipt or verdict or {}).get(
-                                "mission_id", cur.parent.name
-                            ),
-                            "outcome": (brief or {}).get("outcome", "—"),
-                            "round": (receipt or verdict or {}).get("round", 0),
-                            "builder_status": (receipt or {}).get("status", "pending"),
-                            "verdict": (verdict or {}).get("status", "unverified"),
-                            "defects": len((verdict or {}).get("defects", [])),
-                            "deliverables": (receipt or {}).get("deliverables", []),
+                            **evidence,
+                            "mission_id": evidence["mission_id"] or cur.parent.name,
+                            "outcome": evidence["outcome"] or "—",
+                            "round": evidence["round"] or 0,
+                            "builder_status": evidence["builder_status"] or "pending",
+                            "verdict": evidence["verdict"] or "unverified",
                             "updated_utc": datetime.fromtimestamp(
                                 mtime, tz=timezone.utc
                             ).strftime("%Y-%m-%d %H:%M"),
@@ -229,18 +230,29 @@ def render_html_cockpit(data: dict[str, object]) -> str:
             v = str(m["verdict"])
             badge_cls = (
                 "pill-ok"
-                if v == "PASS"
+                if m["state"] == "verified" and m["binding"] == "content_bound" and m["checked_files"]
                 else "pill-warn"
-                if v in ("REVISE", "unverified")
+                if m["state"] in ("verified", "review_pending", "completed", "partial", "missing")
                 else "pill-bad"
             )
+            binding_note = {
+                "declared_only": "Legacy: declared fields only",
+                "partially_bound": "Partial binding: a handoff hash is missing",
+            }.get(m["binding"])
+            if m["state"] == "verified" and not m["checked_files"]:
+                binding_note = binding_note or "Records only: no required files checked"
+            if m["checked_files"]:
+                v += f" · {len(m['checked_files'])} file(s) matched"
+            binding_warning = f"<br><span class='pill pill-warn'>{binding_note}</span>" if binding_note else ""
+            if m["reasons"]:
+                binding_warning += f"<br>{esc('; '.join(m['reasons']))}"
             defects_suffix = f" ({m['defects']} defects)" if m["defects"] else ""
             mission_rows += (
                 f"<tr><td><strong>{esc(str(m['project']))}</strong><br>"
                 f"<code>{esc(str(m['mission_id']))}</code></td>"
                 f"<td>{esc(str(m['outcome']))}</td>"
-                f"<td>R{m['round']} · {esc(str(m['builder_status']))}</td>"
-                f"<td><span class='pill {badge_cls}'>{esc(v)}</span>{defects_suffix}</td>"
+                f"<td>R{m['round']} · {esc(str(m['state']))}</td>"
+                f"<td><span class='pill {badge_cls}'>{esc(v)}</span>{defects_suffix}{binding_warning}</td>"
                 f"<td>{esc(str(m['updated_utc']))}</td></tr>"
             )
     else:
@@ -359,7 +371,7 @@ def render_html_cockpit(data: dict[str, object]) -> str:
   <section id="missions">
     <h2>Active Dual-Plane Missions (.work/brief → receipt → verdict)</h2>
     <div class="card"><table>
-      <thead><tr><th>Project / ID</th><th>Outcome</th><th>Builder</th><th>Verifier Verdict</th><th>Updated</th></tr></thead>
+      <thead><tr><th>Project / ID</th><th>Outcome</th><th>Evidence state</th><th>Verifier Verdict</th><th>Updated</th></tr></thead>
       <tbody>{mission_rows}</tbody>
     </table></div>
   </section>
@@ -427,7 +439,8 @@ def main(argv: list[str] | None = None) -> int:
             f"deliverables={len(data['deliverables'])}, spines={len(data['spines'])}, watches={len(data['watches'])}"
         )
         for m in data["missions"][:8]:
-            print(f"  [MISSION] {m['project']} ({m['mission_id']}): {m['builder_status']} / {m['verdict']} — {m['outcome']}")
+            print(f"  [MISSION] {m['project']} ({m['mission_id']}): {m['state']} / {m['verdict']} "
+                  f"(binding: {m['binding']}) — {m['outcome']}")
         for d in data["deliverables"][:8]:
             print(f"  [HTML]    {d['project']}/{d['name']} ({d['updated_utc']})")
     return 0

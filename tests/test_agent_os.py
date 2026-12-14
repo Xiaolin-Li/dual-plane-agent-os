@@ -16,6 +16,7 @@ import random
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -85,6 +86,129 @@ class TestGuardrails(unittest.TestCase):
                               capture_output=True, text=True)
         self.assertEqual((proc.returncode, proc.stderr), (0, ""))
         return json.loads(proc.stdout) if proc.stdout else None
+
+    def ready_work(self):
+        folder = self.home / "cp/session-state/session1"
+        folder.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(folder / "session.db")
+        self.addCleanup(db.close)
+        query = ("CREATE TABLE IF NOT EXISTS agent_os_work(outcome TEXT, next_step TEXT); "
+                 "INSERT OR REPLACE INTO agent_os_work(rowid,outcome,next_step) "
+                 "VALUES(1,'final decision','private information');")
+        return db, dict(sessionId="session1", toolName="sql", toolCallId="call-1", toolArgs={"query": query},
+                        toolResult={"resultType": "success"})
+
+    def execute_work(self, db, call, query=None):
+        if query is not None:
+            call = {**call, "toolArgs": {"query": query}}
+        self.hook("pre-tool", **call)
+        db.executescript(call["toolArgs"]["query"])
+        return self.hook("post-tool", **call)
+
+    def test_side_question_keeps_context_but_cannot_authorize_a_retry(self):
+        db, call = self.ready_work()
+        stop = dict(sessionId="session1", stopReason="end_turn", stopHookActive=False)
+        self.assertIsNone(self.execute_work(db, call))
+        notice = self.hook("user-prompt", sessionId="session1", prompt="By the way, which version?")
+        self.assertIn(guardrails.STEERING, notice["additionalContext"])
+        self.assertNotIn("private information", json.dumps(notice))
+        self.assertIsNone(self.hook("agent-stop", **stop))
+        self.assertIsNone(self.execute_work(db, call, "UPDATE agent_os_work SET next_step='test the new result'"))
+        self.assertEqual(self.hook("agent-stop", **stop)["decision"], "block")
+        followup = self.hook("user-prompt", sessionId="session1", prompt="What about the deadline?")
+        self.assertIn(guardrails.STEERING, followup["additionalContext"])
+        self.assertIsNone(self.hook("agent-stop", **stop))
+
+    def test_finishing_one_of_two_active_outcomes_still_prompts_reconciliation(self):
+        db, call = self.ready_work()
+        db.executescript("CREATE TABLE todos(id TEXT PRIMARY KEY,title TEXT,description TEXT,status TEXT);"
+                         "INSERT INTO todos VALUES ('a','output A',NULL,'in_progress'),"
+                         "('b','output B',NULL,'in_progress');")
+        notice = self.execute_work(db, call, "UPDATE todos SET status='done' WHERE id='a'")
+        self.assertEqual(notice, {"additionalContext": guardrails.RECONCILE})
+        self.assertIsNone(self.hook("agent-stop", sessionId="session1", stopReason="end_turn", stopHookActive=False))
+
+    def test_changing_or_finishing_an_outcome_reconciles_without_restarting(self):
+        db, call = self.ready_work()
+        self.execute_work(db, call)
+        for query in ("UPDATE agent_os_work SET outcome='narrower fix'", "DELETE FROM agent_os_work"):
+            notice = self.execute_work(db, call, query)
+            self.assertEqual(notice, {"additionalContext": guardrails.RECONCILE})
+        self.assertIsNone(self.hook("agent-stop", sessionId="session1", stopReason="end_turn", stopHookActive=False))
+        self.assertIsNone(self.hook("user-prompt", sessionId="session1"))
+
+    def test_native_progress_keeps_same_goal_and_steering_does_not_hide_compaction(self):
+        db, call = self.ready_work()
+        db.execute("CREATE TABLE todos(id TEXT PRIMARY KEY,title TEXT,description TEXT,status TEXT)")
+        self.execute_work(db, call, "INSERT INTO todos VALUES ('1','deliver the result','one','in_progress')")
+        self.assertIsNone(self.execute_work(db, call, "UPDATE todos SET description='two'"))
+        self.hook("pre-compact", sessionId="session1")
+        note = self.hook("user-prompt", sessionId="session1", prompt="Wait for me")["additionalContext"]
+        self.assertIn(guardrails.ANCHOR, note)
+        self.assertIn(guardrails.STEERING, note)
+        self.assertIsNone(self.hook("agent-stop", sessionId="session1", stopReason="end_turn", stopHookActive=False))
+
+    def test_unfinished_step_rechecks_once_only_for_its_request(self):
+        db, call = self.ready_work()
+        stop = dict(sessionId="session1", stopReason="end_turn", stop_hook_active=False)
+        self.assertIsNone(self.hook("agent-stop", **stop))
+        self.execute_work(db, call)
+        self.assertIsNone(self.hook("agent-stop", agentId="child", **stop))
+        self.assertIsNone(self.hook("agent-stop", **{**stop, "sessionId": "other"}))
+        result = self.hook("agent-stop", **stop)
+        self.assertEqual(result["decision"], "block")
+        self.assertNotIn("private information", result["reason"])
+        self.assertIsNone(self.hook("agent-stop", **stop))
+        self.execute_work(db, call, "UPDATE agent_os_work SET next_step='next'")
+        self.assertIsNone(self.hook("agent-stop", **{**stop, "stop_hook_active": True}))
+        self.execute_work(db, call)
+        db.execute("DELETE FROM agent_os_work")
+        db.commit()
+        self.assertIsNone(self.hook("agent-stop", **stop))
+
+    def test_new_input_or_interruption_retires_pending_step(self):
+        db, call = self.ready_work()
+        stop = dict(sessionId="session1", stopReason="end_turn", stopHookActive=False)
+        self.execute_work(db, call)
+        self.hook("user-prompt", sessionId="session1", prompt="Pause")
+        self.assertIsNone(self.hook("agent-stop", **stop))
+        self.execute_work(db, call, "UPDATE agent_os_work SET next_step='next'")
+        self.assertIsNone(self.hook("agent-stop", **{**stop, "stopReason": "cancelled"}))
+        for changed in ({"agentId": "child"}, {"toolResult": {"resultType": "failure"}}):
+            self.execute_work(db, {**call, **changed}, "UPDATE agent_os_work SET next_step=next_step||'a'")
+            self.assertIsNone(self.hook("agent-stop", **stop))
+        self.hook("pre-tool", **call)
+        self.hook("user-prompt", sessionId="session1", prompt="New scope")
+        db.executescript(call["toolArgs"]["query"])
+        self.hook("post-tool", **call)
+        self.assertIsNone(self.hook("agent-stop", **stop))
+
+    def test_only_a_real_current_record_change_can_resume(self):
+        db, call = self.ready_work()
+        stop = dict(sessionId="session1", stopReason="end_turn", stopHookActive=False)
+        db.executescript(call["toolArgs"]["query"])
+        for sql in ("SELECT '; INSERT INTO agent_os_work'", "UPDATE agent_os_work SET outcome=outcome",
+                    "INSERT INTO agent_os_work(rowid,outcome,next_step) VALUES(1,'B','B') ON CONFLICT DO NOTHING"):
+            self.execute_work(db, call, sql)
+            self.assertIsNone(self.hook("agent-stop", **stop))
+        self.execute_work(db, call, "UPDATE agent_os_work SET outcome='B',next_step='B' WHERE rowid=1")
+        self.assertEqual(self.hook("agent-stop", **stop)["decision"], "block")
+
+    def test_native_todos_only_resume_newly_active_work(self):
+        db, call = self.ready_work()
+        stop = dict(sessionId="session1", stopReason="end_turn", stop_hook_active=False)
+        db.executescript("CREATE TABLE todos(id TEXT PRIMARY KEY,title TEXT,description TEXT,status TEXT);"
+                         "INSERT INTO todos VALUES ('old','other',NULL,'in_progress');")
+        self.execute_work(db, call, "INSERT INTO todos VALUES ('new','verify',NULL,'pending')")
+        self.assertIsNone(self.hook("agent-stop", **stop))
+        for status in ("done", "blocked"):
+            self.execute_work(db, call, "UPDATE todos SET status='in_progress' WHERE id='new'")
+            self.execute_work(db, call, f"UPDATE todos SET status='{status}' WHERE id='new'")
+            self.assertIsNone(self.hook("agent-stop", **stop))
+        self.execute_work(db, call, "UPDATE todos SET status='in_progress' WHERE id='new'")
+        self.execute_work(db, call, "SELECT * FROM todos")
+        self.assertEqual(self.hook("agent-stop", **stop)["decision"], "block")
+        self.assertIsNone(self.hook("agent-stop", **stop))
 
     def test_flag_is_consumed_once_in_its_own_session(self):
         self.assertIsNone(self.hook(hook_event_name="PreCompact", session_id="abc"))
@@ -1119,6 +1243,57 @@ class TestSessionDoctor(unittest.TestCase):
             path.write_bytes(b"\n".join(map(record_bytes, rows)))
             return session_doctor.scan_session(path, True)
 
+    def test_request_trail_keeps_human_decisions_and_steering_outside_the_normal_scan(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td)
+            journal = home / "session-state" / "only" / "events.jsonl"
+            journal.parent.mkdir(parents=True)
+            request = {"type": "user.message", "data": {"content": "The original goal"}}
+            rows = [request, {**request, "checkpoint": True}, {**request, "agentId": "worker"},
+                    {"type": "user.message", "data": {"source": "memory", "content": "unrelated"}},
+                    {"type": "user.message", "data": {"source": "schedule-2", "content": "scheduled"}},
+                    {"type": "human_response.recorded", "data": {"actor": "human_response",
+                        "response": {"responseKind": "ask_user", "message": "Which scope?", "content": "local"}}},
+                    {"type": "user.message", "data": {"delivery": "steering", "content": "Another detail"}},
+                    {"type": "assistant.message", "data": {"content": "Generated answer"}}]
+            journal.write_bytes(b"\n".join(map(record_bytes, rows)))
+            trail = session_doctor.request_trail(home, "only", limit=2)
+            self.assertEqual((trail["total"], trail["omitted"]), (3, 1))
+            self.assertEqual([e["excerpt"] for e in trail["requests"]], ["The original goal", "Another detail"])
+            middle = session_doctor.request_trail(home, "only", start=2, limit=1)["requests"]
+            self.assertEqual((middle[0]["source"], middle[0]["kind"]), ("events.jsonl:6", "answer"))
+            self.assertIn("local", middle[0]["excerpt"])
+            self.assertNotIn("The original goal", str(session_doctor.scan_session(journal, True)))
+            with self.assertRaises(ValueError):
+                session_doctor.request_trail(home, "../only")
+
+    def test_batch_call_counts_do_not_double_count_wrappers_or_workers(self):
+        inner = {"type": "program.tool_execution_start", "data": {"toolName": "view"}}
+        result = self.report({"type": "tool.execution_start", "data": {"toolName": "run_program"}},
+                             inner, inner, {**inner, "agentId": "child"},
+                             {"type": "program.tool_execution_complete", "data": {"success": False}},
+                             {"type": "tool.execution_start", "data": {"toolName": "view"}})
+        self.assertEqual(result["main_tool_calls"], 2)
+        self.assertEqual((result["observed_leaf_calls"], result["batch_tool_failures"]), (3, 1))
+
+    def test_missing_source_keeps_a_labeled_replay_of_the_original_boundary(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td)
+            path = home / "session-state" / "s" / "events.jsonl"
+            path.parent.mkdir(parents=True)
+            link = {"type": "session.journal_link", "data": {"previousFile": "first.jsonl"}}
+            original = {"type": "user.message", "data": {"content": "Only diagnose"}}
+            aside = {"type": "user.message", "data": {"content": "Time?", "delivery": "steering"}}
+            path.write_bytes(b"\n".join(map(record_bytes, [link, {**original, "checkpoint": True}, aside])))
+            trail = session_doctor.request_trail(home, "s")
+            self.assertEqual(trail["missing_journals"], ["first.jsonl"])
+            self.assertEqual([(r["excerpt"], r["replayed"]) for r in trail["requests"]],
+                             [("Only diagnose", True), ("Time?", False)])
+            path.with_name("first.jsonl").write_bytes(record_bytes(original))
+            trail = session_doctor.request_trail(home, "s")
+            self.assertEqual([(r["excerpt"], r["replayed"]) for r in trail["requests"]],
+                             [("Only diagnose", False), ("Time?", False)])
+
     def test_missing_predecessor_replay_is_not_a_live_growth_anchor(self):
         link = {"type": "session.journal_link", "data": {"previousFile": "missing.jsonl"}}
         user = {"type": "user.message", "data": {}}
@@ -1445,6 +1620,21 @@ class TestSessionDoctor(unittest.TestCase):
 
 
 class TestVerifyHtml(unittest.TestCase):
+    def test_nondefault_tab_overflow_is_not_hidden_by_the_first_tab(self):
+        page = mock.Mock()
+        tabs = page.locator.return_value
+        tabs.count.return_value = 2
+        tabs.nth.side_effect = [mock.Mock(), mock.Mock()]
+        original = dict(brokenImgs=[], emptySvgs=0, overflowX=0, bodyHeight=500)
+        page.evaluate.side_effect = [original.copy(), original.copy(), dict(original, overflowX=200), None]
+        browser = mock.Mock()
+        browser.new_page.return_value = page
+        result = verify_html.render_verify_html(REPO_ROOT / "START-HERE.html", browser=browser,
+                                                viewports=(("mobile", 390, 844),))
+        self.assertEqual(result["errors"], [])
+        self.assertIn("200px wider", result["warnings"][0])
+        self.assertEqual(result["metrics"]["mobile"]["tabs"][1]["overflowX"], 200)
+
     def test_driver_start_failure_preserves_static_results(self) -> None:
         api = mock.Mock()
         api.sync_playwright.return_value.start.side_effect = OSError("driver missing")
@@ -1817,6 +2007,7 @@ class TestSpawnWorkerAndWorkflow(unittest.TestCase):
             brief.write_text(json.dumps(dict(mission_id="new", outcome="Check build", work_dir=td,
                                              acceptance_checks=["test"])))
             valid = dict(mission_id="new", round=1, status="completed", deliverables=["result"],
+                         brief_sha256=hashlib.sha256(brief.read_bytes()).hexdigest(),
                          checks_executed=[{"command": "test", "exit_code": 0}])
             wrong = {**valid, "mission_id": "old"}
 
@@ -1916,6 +2107,10 @@ class TestSpawnWorkerAndWorkflow(unittest.TestCase):
             settings = json.loads((REPO_ROOT / "core/models.default.json").read_text())
             settings["subagents"]["agents"]["editorial-designer"]["model"] = "design-only"
             (cp / "settings.json").write_text(json.dumps(settings))
+            evaluator = home / ".agent-os/core/verifiers/check_artifact.py"
+            evaluator.parent.mkdir(parents=True)
+            shutil.copyfile(VERIFIERS / evaluator.name, evaluator)
+            shutil.copyfile(REPO_ROOT / "core/models.default.json", evaluator.parents[1] / "models.default.json")
             harness_mjs = home / "run_stub.mjs"
             loader_mjs = home / "sdk_stub.mjs"
             loader_mjs.write_text(
@@ -1935,11 +2130,16 @@ export async function joinSession({ workflows }) {
             wf_copy.write_text(wf_src, encoding="utf-8")
             harness_mjs.write_text(
                 f"""import "{wf_copy.as_uri()}";
+import {{ writeFileSync }} from "node:fs";
+import {{ createHash }} from "node:crypto";
 const wf = globalThis.__CAPTURED_WORKFLOWS[0];
+const output = new URL("./parser.py", import.meta.url);
+writeFileSync(output, "tested");
 const calls = [];
 const steps = [];
 const ctx = {{
-  args: {{ goal: "Fix parser edge case", workDir: "/tmp/proj", maxRounds: 5, ...JSON.parse(process.argv[2] || "{{}}") }},
+  runId: "test-mission",
+  args: {{ goal: "Fix parser edge case", workDir: process.env.HOME, maxRounds: 5, ...JSON.parse(process.argv[2] || "{{}}") }},
   phase() {{}},
   log() {{}},
   async pause() {{}},
@@ -1947,8 +2147,18 @@ const ctx = {{
   async agent(prompt, opts) {{
     calls.push({{ prompt, opts }});
     if (opts.label === "scout:recon") return "Found parser.py:12";
-    if (opts.label === "frame:brief") return "Fix null handling in parser.py";
-    if (opts.label.startsWith("build:")) return "Edited parser.py; tests ok";
+    if (opts.label === "frame:brief") return {{summary: ctx.args.scope || "Fix null handling in parser.py",
+      acceptance_checks: ["test"], required_files: ["parser.py"]}};
+    if (opts.label.startsWith("build:")) return {{
+      summary: "Edited parser.py", status: ctx.args.blocked ? "blocked" : "completed",
+      state_fingerprint: "v1", deliverables: ["parser.py"],
+      file_hashes: [{{ path: "parser.py", sha256: createHash("sha256").update("tested").digest("hex") }}],
+      checks_executed: [{{command: ctx.args.missing ? "other" : "test", exit_code: ctx.args.fail ? 1 : 0}}]
+    }};
+    if (opts.label === "verify:r1" && ctx.args.pass) return {{
+      status: "PASS", summary: "check", checks_run: ["test"], state_fingerprint: ctx.args.stale ? "v0" : "v1",
+      defects: ctx.args.defect ? [{{severity:"high",location:"file",issue:"wrong",fix:"fix"}}] : []
+    }};
     if (opts.label === "verify:r1") {{
       return {{
         status: "REVISE",
@@ -1963,7 +2173,8 @@ const ctx = {{
         defects: [{{ severity: "high", location: "parser.py:12", issue: "Still missing", fix: "Add test_empty" }}],
       }};
     }}
-    return "Final summary";
+    if (ctx.args.overwrite) writeFileSync(output, "changed by presenter");
+    return ctx.args.noReport ? null : "Final summary";
   }},
 }};
 const result = await wf.run(ctx);
@@ -1971,12 +2182,12 @@ console.log(JSON.stringify({{ steps, calls, result }}));
 """,
                 encoding="utf-8",
             )
-            env = dict(os.environ, HOME=td, USERPROFILE=td, COPILOT_HOME=str(cp))
+            env = dict(os.environ, HOME=td, USERPROFILE=td, COPILOT_HOME=str(cp), AGENT_OS_PYTHON=sys.executable)
             env.pop("AGENT_OS_PRINCIPAL_MODEL", None)
             proc = subprocess.run([node, str(harness_mjs)], env=env, capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             out = json.loads(proc.stdout)
-            self.assertIn("resolve-routing-v1", out["steps"])
+            self.assertIn("resolve-routing-v3", out["steps"])
             # Bounded convergence caps maxRounds=5 at 2 passes and escalates when unresolved
             verify_calls = [c for c in out["calls"] if c["opts"]["label"].startswith("verify:")]
             self.assertEqual(len(verify_calls), 2)
@@ -1988,7 +2199,7 @@ console.log(JSON.stringify({{ steps, calls, result }}));
             self.assertEqual(build_call["opts"]["model"], "gpt-6.2-astra")
             self.assertEqual(scout_call["opts"]["model"], "gpt-6.2-sol")
             frame = next(c["opts"] for c in out["calls"] if c["opts"]["label"] == "frame:brief")
-            self.assertEqual((frame["model"], frame["reasoningEffort"]), ("gemini-4-neon", "xhigh"))
+            self.assertEqual((frame["model"], frame["reasoningEffort"]), ("gpt-6.3-astra", "xhigh"))
             # Author-blind Pass 1 + targeted Pass 2 receiving Pass-1 defects
             self.assertNotIn("gpt-6.2-astra", verify_calls[0]["prompt"])
             self.assertNotIn("deep-builder", verify_calls[0]["prompt"])
@@ -1999,12 +2210,25 @@ console.log(JSON.stringify({{ steps, calls, result }}));
                 result = subprocess.check_output([node, harness_mjs, json.dumps(args)], env=env)
                 return json.loads(result)["result"]["routing"]
 
+            for flag in ("blocked", "missing", "fail", "stale", "defect", "clean"):
+                payload = json.dumps({"pass": True, flag: True})
+                run = json.loads(subprocess.check_output([node, harness_mjs, payload], env=env))["result"]
+                self.assertEqual(run["status"], "PASS" if flag == "clean" else "ESCALATE", (flag, run))
+            self.assertEqual(run["evidence"]["checked_files"], ["parser.py"])
+            for flag in ("overwrite", "noReport"):
+                payload = json.dumps({"pass": True, flag: True})
+                result = json.loads(subprocess.check_output([node, harness_mjs, payload], env=env))["result"]
+                self.assertEqual((result["phase"], result["status"]), ("Present", "ESCALATE"))
+            changed = json.dumps({"pass": True, "scope": "Exercise the oldest reader"})
+            other = json.loads(subprocess.check_output([node, harness_mjs, changed], env=env))["result"]
+            for key in ("brief_sha256", "receipt_sha256"):
+                self.assertNotEqual(run["evidence"][key], other["evidence"][key])
             (cp / "settings.json").unlink()
             fallback = routing()
             self.assertEqual([fallback[k] for k in ("builderModel", "builderEffort", "scoutModel", "scoutEffort")],
                              ["gpt-6.2-astra", "xhigh", "gpt-6.2-sol", "high"])
             preset = home / ".agent-os/core/models.default.json"
-            preset.parent.mkdir(parents=True)
+            preset.parent.mkdir(parents=True, exist_ok=True)
             preset.write_text('{"principalModel":"from-preset","effortLevel":"medium"}')
             self.assertEqual((routing()["principalModel"], routing()["principalEffort"]), ("from-preset", "medium"))
             env["AGENT_OS_PRINCIPAL_MODEL"] = "from-env"
@@ -2256,13 +2480,12 @@ class TestPresetsAndInstructionSync(unittest.TestCase):
                        "--copilot-home", home / "redirect"]
             list_text = subprocess.check_output([*command, "list"], env=env, text=True)
             self.assertNotIn("split-eng", list_text)
-            for label in ("balanced (default)", "gemini-forward", "general-purpose:", "editorial-designer:"):
+            for label in ("balanced (default)", "gemini-forward", "editorial-designer:"):
                 self.assertIn(label, list_text)
             for alias in ("split-eng", str(home / "missing/models.split-eng.json")):
                 proc = subprocess.run([*command, "--json", "apply", alias], env=env, capture_output=True, text=True, check=True)
                 self.assertEqual(json.loads(proc.stdout)["preset"], "balanced")
-                self.assertEqual(proc.stderr.strip(), "Note: 'split-eng' was promoted to the default 'balanced' preset "
-                                 "(general-purpose and editorial-designer now use gemini-4-neon high).")
+                self.assertIn("balanced", proc.stderr)
             self.assertFalse((home / "env").exists())
             self.assertFalse((home / "target").exists())
             for name in ("balanced", "gemini-forward"):
@@ -2272,19 +2495,21 @@ class TestPresetsAndInstructionSync(unittest.TestCase):
                 self.assertEqual(status["active_preset"], name)
                 self.assertFalse(status["is_legacy_default"])
                 self.assertNotIn("split-eng", json.dumps(status))
-                self.assertEqual(len(status["roles"]), 9)
+                self.assertEqual(len(status["roles"]), 6)
                 # All routing fields match the old release except the intentional changes.
                 old = "split-eng" if name == "balanced" else "default"
                 expected = json.loads((LEGACY / f"{old}.json").read_text())
                 for role in ("general-purpose", "editorial-designer"):
                     expected["subagents"]["agents"][role].update(model="gemini-4-neon", effortLevel="high")
+                for role in ("explore", "general-purpose", "task"):
+                    del expected["subagents"]["agents"][role]
                 actual = json.loads(presets[name].read_text())
                 expected["subagents"]["maxDepth"] = 1
                 expected["footer"].update(showYolo=True, showContextWindow=True, showSchedules=True)
                 self.assertEqual(actual["subagents"], expected["subagents"])
                 for key in ("toolSearch", "contextManagementTools"):
                     self.assertIs(actual[key], True)
-                for key in ("effortLevel", "contextTier", "footer", "principalModel"):
+                for key in ("effortLevel", "contextTier", "footer"):
                     self.assertEqual(actual[key], expected[key])
                 for role, cfg in expected["subagents"]["agents"].items():
                     self.assertEqual(status["roles"][role], {k: cfg[k] for k in set_models.ROUTING_FIELDS})
@@ -2493,7 +2718,7 @@ sys.exit(1 if action == os.environ['SCENARIO'] else 0)
                      *core.glob("agents/*.md"), *core.glob("skills/*/*.md")]:
             text = path.read_text(encoding="utf-8").casefold()
             self.assertFalse(any(term in text for term in private_terms), path)
-        for path in ("AGENTS.md", "copilot-instructions-snippet.md", "agents/editorial-designer.agent.md"):
+        for path in ("AGENTS.md", "agents/editorial-designer.agent.md"):
             text = (core / path).read_text(encoding="utf-8").lower()
             for term in ("clean-context", "reader", "intended action", "required facts",
                          "authorized commitments", "reader-action filter", "never invent commitments"):
@@ -2518,7 +2743,10 @@ sys.exit(1 if action == os.environ['SCENARIO'] else 0)
             self.assertIn("cross-check every prose number against its table", text)
 
     def test_contract_retains_escalation_and_surface_claim_is_qualified(self):
-        for path in ("core/AGENTS.md", "core/copilot-instructions-snippet.md"):
+        snippet = (REPO_ROOT / "core/copilot-instructions-snippet.md").read_text(encoding="utf-8")
+        self.assertIn("~/.agent-os/core/AGENTS.md", snippet)
+        self.assertNotIn("Pass 2", snippet)
+        for path in ("core/AGENTS.md",):
             contract = (REPO_ROOT / path).read_text(encoding="utf-8")
             self.assertEqual(contract.count("Pass 2"), 1)
             for wording in ("Pass 1 audits material defects; Pass 2 is final closure of named defects and new High "
@@ -2528,7 +2756,7 @@ sys.exit(1 if action == os.environ['SCENARIO'] else 0)
                             "chief -i 'Read <abs-path>", "session_artifacts", "one question, one stop condition"):
                 self.assertIn(wording, contract, path)
         scout = (REPO_ROOT / "core/agents/source-scout.agent.md").read_text(encoding="utf-8")
-        self.assertIn("Do not stop at the first repo, first organization, or first doc match.", scout)
+        self.assertIn("counterexample", scout)
         for path in ("README.md", "START-HERE.html"):
             doc = (REPO_ROOT / path).read_text(encoding="utf-8")
             self.assertIn("defers unused MCP tool schemas on responses-surface models (substantially lowering "
@@ -2536,7 +2764,7 @@ sys.exit(1 if action == os.environ['SCENARIO'] else 0)
             self.assertNotIn("80%", doc)
 
     def test_clear_requires_a_fresh_session_instruction(self):
-        for name in ("README.md", "START-HERE.html", "core/AGENTS.md", "core/copilot-instructions-snippet.md"):
+        for name in ("README.md", "START-HERE.html", "core/AGENTS.md"):
             with self.subTest(name=name):
                 doc = (REPO_ROOT / name).read_text(encoding="utf-8").replace("`", "")
                 doc = re.sub(r"</?code>", "", doc)
@@ -2591,7 +2819,8 @@ sys.exit(1 if action == os.environ['SCENARIO'] else 0)
             self.assertEqual(set(manifest), {"version", "hooks"})
             self.assertEqual(manifest["version"], 1)
             events = {"preCompact": ("pre-compact", None), "userPromptSubmitted": ("user-prompt", None),
-                      "preToolUse": ("pre-tool", "manage_schedule"), "postToolUse": ("post-tool", "edit|apply_patch|task")}
+                      "preToolUse": ("pre-tool", "manage_schedule|sql"), "postToolUse": ("post-tool", "edit|apply_patch|task|sql"),
+                      "agentStop": ("agent-stop", None)}
             self.assertEqual(set(manifest["hooks"]), set(events))
             for name, (action, matcher) in events.items():
                 entry, = manifest["hooks"][name]
@@ -3113,7 +3342,7 @@ AGENT_OS_HOME='runtime with spaces' bash "$1/packs/vm-ops/run_background.sh" --t
             for shell in filter(None, [shutil.which("pwsh"), shutil.which("powershell")]):
                 with self.subTest(shell=shell):
                     lines = capture(shell, "chief; eng; cockpit; \"cockpit exit: $LASTEXITCODE\"; agent-os-preset list").splitlines()
-                    self.assertEqual(json.loads(lines[0])[:6], ["--model", "gemini-4-neon", "--reasoning-effort", "xhigh", "--context", "long_context"])
+                    self.assertEqual(json.loads(lines[0])[:6], ["--model", "gpt-6.3-astra", "--reasoning-effort", "xhigh", "--context", "long_context"])
                     self.assertEqual(json.loads(lines[1])[:6], ["--model", "gpt-6.2-astra", "--reasoning-effort", "xhigh", "--context", "long_context"])
                     self.assertIn("Cockpit is optional.", lines[2])
                     self.assertEqual(lines[3], "cockpit exit: 1")

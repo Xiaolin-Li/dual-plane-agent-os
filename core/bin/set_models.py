@@ -19,8 +19,7 @@ import tempfile
 from datetime import datetime, timezone
 
 ROUTING_FIELDS = ("model", "effortLevel", "contextTier")
-SUMMARY_ROLES = ("deep-builder", "clean-verifier", "rubber-duck", "code-review",
-                 "general-purpose", "editorial-designer", "source-scout", "explore", "task")
+RETIRED_PINS = ("general-purpose", "explore", "task")
 
 # Frozen routing from the shipped recipes, independent of today's mutable preset files.
 _ASTRA = ("gpt-6.2-astra", "xhigh")
@@ -39,6 +38,28 @@ LEGACY_SHIPPED_PRESETS = {
         "explore": ("gpt-6.2-sol", "medium"),
     },
 }
+
+
+def chief_defaults(settings: dict) -> dict[str, str]:
+    path = pathlib.Path(__file__).resolve().parents[1] / "models.default.json"
+    recipe = json.loads(path.read_text(encoding="utf-8-sig"))
+    return {
+        "model": os.environ.get("AGENT_OS_PRINCIPAL_MODEL") or settings.get("model") or recipe["principalModel"],
+        "effortLevel": settings.get("effortLevel") or recipe["effortLevel"],
+        "contextTier": settings.get("contextTier") or recipe["contextTier"],
+    }
+
+
+def previous_pins(agents: dict) -> bool:
+    """Only an exact, complete v2 table is eligible for removing shipped pins."""
+    for older in LEGACY_SHIPPED_PRESETS.values():
+        routing = {**older, "general-purpose": _GEMINI, "editorial-designer": _GEMINI}
+        shipped = {role: dict(model=model, effortLevel=effort, contextTier="long_context")
+                   for role, (model, effort) in routing.items()}
+        shipped["rubber-duck"]["autoInvoke"] = True
+        if agents == shipped:
+            return True
+    return False
 
 
 def resolve_copilot_home(target_home: pathlib.Path | None = None,
@@ -90,8 +111,7 @@ def load_preset(name_or_path: str, presets: dict[str, pathlib.Path]) -> tuple[st
     cand = pathlib.Path(name_or_path).expanduser()
     retired_path = pathlib.PureWindowsPath(name_or_path).name == "models.split-eng.json"
     if name_or_path == "split-eng" or (retired_path and not cand.exists()):
-        print("Note: 'split-eng' was promoted to the default 'balanced' preset "
-              "(general-purpose and editorial-designer now use gemini-4-neon high).", file=sys.stderr)
+        print("Note: 'split-eng' is now the 'balanced' specialist preset.", file=sys.stderr)
         name_or_path = "balanced"
         cand = presets[name_or_path]
     elif not cand.is_file():
@@ -208,6 +228,12 @@ def apply_preset(
     if not isinstance(agents, dict):
         raise ValueError(f"{settings_path}: 'subagents.agents' must be a JSON object")
 
+    if (adopt_legacy or sync_existing) and (was_legacy or previous_pins(agents)):
+        for role in RETIRED_PINS:
+            if role not in preset_sub["agents"]:
+                del agents[role]
+                changes.append(f"{role}: removed shipped pin; use host routing")
+
     for role, target in preset_sub["agents"].items():
         cur = agents.get(role)
         if not isinstance(cur, dict):
@@ -238,7 +264,11 @@ def apply_preset(
 
     # Keep sparse custom routing distinguishable on future installs too. Never
     # manufacture an "untouched shipped preset" by filling its missing fields.
-    if not effective_sync and before and not was_legacy and _legacy_preset(data) and not _legacy_preset(preset):
+    old_agents = before.get("subagents", {}).get("agents", {})
+    manufactured = _legacy_preset(data) or (agents != old_agents and (
+        _legacy_preset(data, ignore_missing_retired=True) or previous_pins(agents)
+    ))
+    if not effective_sync and before and not was_legacy and manufactured and not _legacy_preset(preset):
         print("Preserved custom routing: filling missing fields would make it look like a legacy preset.",
               file=sys.stderr)
         data = copy.deepcopy(before)
@@ -254,7 +284,7 @@ def apply_preset(
     return wrote, changes
 
 
-def _legacy_preset(data: dict) -> str | None:
+def _legacy_preset(data: dict, *, ignore_missing_retired: bool = False) -> str | None:
     """Only mark untouched managed settings as safe for automatic adoption."""
     sub, footer = data.get("subagents"), data.get("footer")
     if not isinstance(sub, dict) or not isinstance(footer, dict):
@@ -268,6 +298,12 @@ def _legacy_preset(data: dict) -> str | None:
         expected = {role: dict(model=model, effortLevel=effort, contextTier="long_context")
                     for role, (model, effort) in routing.items()}
         expected["rubber-duck"]["autoInvoke"] = True
+        if ignore_missing_retired:
+            for role in RETIRED_PINS:
+                if role not in sub["agents"]:
+                    expected.pop(role)
+                elif isinstance(sub["agents"][role], dict):
+                    expected[role] = {k: v for k, v in expected[role].items() if k in sub["agents"][role]}
         if sub.get("agents") == expected:
             return f"legacy ({label})"
     return None
@@ -300,6 +336,10 @@ def detect_status(settings_path: pathlib.Path, presets: dict[str, pathlib.Path])
             for field in ROUTING_FIELDS:
                 if field in pcfg and acfg.get(field) != pcfg[field]:
                     diffs.append(f"{role}.{field}={acfg.get(field, '<unset>')} (preset: {pcfg[field]})")
+        for role in sorted(agents.keys() - p_agents.keys()):
+            for field in ROUTING_FIELDS:
+                if field in agents[role]:
+                    diffs.append(f"{role}.{field}={agents[role][field]} (host override)")
         if not diffs:
             exact_match = pname
             best_base = pname
@@ -316,7 +356,7 @@ def detect_status(settings_path: pathlib.Path, presets: dict[str, pathlib.Path])
     }
 
     roles_summary = {}
-    for role in SUMMARY_ROLES:
+    for role in sorted(agents):
         cfg = agents.get(role) or {}
         roles_summary[role] = {
             "model": cfg.get("model", "<unset>"),
@@ -325,6 +365,7 @@ def detect_status(settings_path: pathlib.Path, presets: dict[str, pathlib.Path])
         }
 
     legacy = _legacy_preset(data) if exact_match is None else None
+    chief = chief_defaults(data)
     return {
         "settings_path": str(settings_path),
         "active_preset": exact_match or legacy or "custom",
@@ -337,9 +378,9 @@ def detect_status(settings_path: pathlib.Path, presets: dict[str, pathlib.Path])
         "is_legacy_default": legacy is not None,
         "closest_preset": best_base,
         "diffs_from_closest": best_diffs,
-        "principal_launch_default": os.environ.get("AGENT_OS_PRINCIPAL_MODEL") or "gemini-4-neon",
-        "principal_effort": data.get("effortLevel") or "xhigh",
-        "principal_context": data.get("contextTier") or "long_context",
+        "principal_launch_default": chief["model"],
+        "principal_effort": chief["effortLevel"],
+        "principal_context": chief["contextTier"],
         "roles": roles_summary,
         "env_overrides": env_overrides,
     }
@@ -355,6 +396,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd")
     sub.add_parser("status", help="Show active subagent routing from settings.json.")
     sub.add_parser("list", help="List available presets.")
+    sub.add_parser("chief", help="Resolve the next chief launch, not a running session.")
 
     p_apply = sub.add_parser("apply", help="Apply a preset to settings.json.")
     p_apply.add_argument("preset", help="Preset name (balanced, gemini-forward) or JSON path.")
@@ -370,6 +412,14 @@ def main(argv: list[str] | None = None) -> int:
     settings_path = resolve_copilot_home(args.target_home, args.copilot_home) / "settings.json"
 
     try:
+        if cmd == "chief":
+            settings = json.loads(settings_path.read_text(encoding="utf-8-sig")) if settings_path.exists() else {}
+            values = chief_defaults(settings)
+            if any(not isinstance(v, str) or not v.strip() or any(c.isspace() for c in v)
+                   or v.startswith("-") for v in values.values()):
+                raise ValueError("Invalid chief routing in settings, environment or recipe")
+            print(json.dumps(values) if args.json else "\t".join(values[k] for k in ROUTING_FIELDS))
+            return 0
         if cmd == "list":
             rows = []
             for name in sorted({k for k in presets if k != "default"}):
@@ -382,8 +432,7 @@ def main(argv: list[str] | None = None) -> int:
                     "builder": f"{pa.get('deep-builder', {}).get('model')} ({pa.get('deep-builder', {}).get('effortLevel')})",
                     "verifier": f"{pa.get('clean-verifier', {}).get('model')} ({pa.get('clean-verifier', {}).get('effortLevel')})",
                     "scout": f"{pa.get('source-scout', {}).get('model')} ({pa.get('source-scout', {}).get('effortLevel')})",
-                    **{role: f"{pa.get(role, {}).get('model')} ({pa.get(role, {}).get('effortLevel')})"
-                       for role in ("general-purpose", "editorial-designer")},
+                    "editorial-designer": f"{pa.get('editorial-designer', {}).get('model')} ({pa.get('editorial-designer', {}).get('effortLevel')})",
                 })
             if args.json:
                 print(json.dumps(rows, indent=2))
@@ -392,7 +441,7 @@ def main(argv: list[str] | None = None) -> int:
                 for r in rows:
                     label = r["preset"] + (" (default)" if r["default"] else "")
                     print(f"  - {label} | #2 Builder: {r['builder']} | #3 Verifier: {r['verifier']} | Scout: {r['scout']}"
-                          f" | general-purpose: {r['general-purpose']} | editorial-designer: {r['editorial-designer']}")
+                          f" | editorial-designer: {r['editorial-designer']}")
             return 0
 
         if cmd == "status":

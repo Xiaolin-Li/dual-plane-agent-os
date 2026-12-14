@@ -61,26 +61,28 @@ function _agent_os_read_role {
   return $res
 }
 
-function _agent_os_read_principal {
-  $homeDir = if ($env:COPILOT_HOME) { $env:COPILOT_HOME } else { Join-Path $env:USERPROFILE '.copilot' }
-  $cfg = @{ effort = 'xhigh'; context = 'long_context' }
-  try {
-    $data = Get-Content -LiteralPath (Join-Path $homeDir 'settings.json') -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
-    _agent_os_apply_setting $data 'effortLevel' $cfg 'effort'
-    _agent_os_apply_setting $data 'contextTier' $cfg 'context'
-  } catch { }
-  return $cfg
+function _agent_os_chief_args {
+  param([object[]]$UserArgs)
+  $py = _agent_os_python
+  $script = Join-Path $PSScriptRoot '..\bin\set_models.py'
+  $routing = & $py -B $script chief
+  if ($LASTEXITCODE -ne 0 -or -not $routing) { throw 'Cannot resolve chief routing.' }
+  $values = $routing -split "`t"
+  $flags = @('--model', '--reasoning-effort', '--context')
+  for ($i = 0; $i -lt $flags.Count; $i++) {
+    $flag = $flags[$i]
+    if ($values[$i] -ne 'inherit' -and $UserArgs -notcontains $flag -and -not ($UserArgs -like "$flag=*")) {
+      $flag
+      $values[$i]
+    }
+  }
+  '--yolo'
+  $UserArgs
 }
 
-# Plane 1 Principal (#1): top-level routing, independent of subagent settings
 function chief {
-  $m = if ($env:AGENT_OS_PRINCIPAL_MODEL) { $env:AGENT_OS_PRINCIPAL_MODEL } else { 'gemini-4-neon' }
-  $cfg = _agent_os_read_principal
-  $all = @('--model', $m)
-  if ($cfg.effort) { $all += @('--reasoning-effort', $cfg.effort) }
-  if ($cfg.context) { $all += @('--context', $cfg.context) }
-  $all += @('--yolo') + $args
-  _agent_os_run_cli -CliArgs $all
+  $cliArgs = @(_agent_os_chief_args -UserArgs $args)
+  _agent_os_run_cli -CliArgs $cliArgs
 }
 
 # Plane 2 Deep Builder (#2): follows deep-builder routing in ~/.copilot/settings.json

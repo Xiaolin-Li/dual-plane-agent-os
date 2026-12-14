@@ -33,17 +33,23 @@ _agent_os_python() {
   printf '%s' "python3"
 }
 
-# Plane 1 Principal (#1): top-level routing, independent of subagent settings
+_agent_os_launcher_file="${BASH_SOURCE[0]:-$0}"
+_agent_os_model_script="$(cd "$(dirname "$_agent_os_launcher_file")" && pwd)/../bin/set_models.py"
+
 chief() {
-  local settings="${COPILOT_HOME:-$HOME/.copilot}/settings.json" eff=xhigh ctx=long_context parsed
-  local cli_args=(--model "${AGENT_OS_PRINCIPAL_MODEL:-gemini-4-neon}")
-  if [ -f "$settings" ] && parsed="$("$(_agent_os_python)" -B -c '
-import json, pathlib, sys
-d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8-sig"))
-print(d.get("effortLevel") or "xhigh", d.get("contextTier") or "long_context", sep="\t")
-' "$settings" 2>/dev/null)"; then
-    IFS=$'\t' read -r eff ctx <<< "$parsed"
-  fi
+  local parsed m eff ctx arg
+  local -a cli_args=()
+  parsed="$("$(_agent_os_python)" -B "$_agent_os_model_script" chief)" || return 1
+  IFS=$'\t' read -r m eff ctx <<< "${parsed%$'\r'}"
+  for arg in "$@"; do
+    case "$arg" in
+      --model|--model=*) m=inherit ;;
+      --reasoning-effort|--reasoning-effort=*) eff=inherit ;;
+      --context|--context=*) ctx=inherit ;;
+      --) break ;;
+    esac
+  done
+  [ "$m" = inherit ] || cli_args+=(--model "$m")
   [ "$eff" = inherit ] || cli_args+=(--reasoning-effort "$eff")
   [ "$ctx" = inherit ] || cli_args+=(--context "$ctx")
   _agent_os_run_cli "${cli_args[@]}" --yolo "$@"

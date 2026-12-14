@@ -10,15 +10,11 @@
     "showYolo": true,
     "showSchedules": true
   },
-  "principalModel": "gemini-4-neon",
   "subagents": {
     "maxConcurrency": 4,
     "maxDepth": 1,
     "contextManagementTools": true,
     "agents": {
-      "explore":            { "model": "gemini-4-neon", "effortLevel": "medium", "contextTier": "long_context" },
-      "task":               { "model": "gemini-4-neon", "effortLevel": "high",   "contextTier": "long_context" },
-      "general-purpose":    { "model": "gemini-4-neon", "effortLevel": "high",   "contextTier": "long_context" },
       "code-review":        { "model": "gpt-6.2-astra", "effortLevel": "xhigh",  "contextTier": "long_context" },
       "rubber-duck":        { "model": "gpt-6.2-astra", "effortLevel": "xhigh",  "contextTier": "long_context", "autoInvoke": true },
       "source-scout":       { "model": "gemini-4-neon", "effortLevel": "high",   "contextTier": "long_context" },

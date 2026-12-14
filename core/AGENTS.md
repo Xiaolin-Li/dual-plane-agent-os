@@ -1,26 +1,52 @@
-# Dual-Plane Agent OS — Core Operating Contract
+# Dual-Plane Agent OS
 
-Use this contract in any repository, machine, or CLI harness (GitHub Copilot CLI, Claude Code, OpenAI Codex CLI, or compatible agents).
+## Keep the assignment
 
-## Roles
+Recover the user's original request, later decisions, accepted work and failures. Use the existing
+project record and current sources. For gaps in indexed history, run the installed
+`core/bin/session_doctor.py --requests ID` with Python. Find the local ID from history;
+inspect relevant originals and check for omitted or replayed inputs.
+Treat past advice as a hypothesis. An example tests a system; operate it only if asked.
 
-- **Principal (`#1`, interactive session):** Owns problem framing, dependency and leverage discovery, delegation, editorial taste, plain-language communication, and final acceptance.
-- **Scout (`source-scout`, read-only parallel):** Grounds reality across repositories, docs, prior work, and available tools/MCPs before a build brief is locked.
-- **Builder (`deep-builder`, `#2`):** Owns deep technical investigation, code edits, builds, tests, and structured Evidence Receipts.
-- **Verifier (`clean-verifier` / `rubber-duck`, `#3`):** Operates with **zero shared conversation history** against raw diffs, test logs, and rendered artifacts.
-- **Designer (`editorial-designer`):** Rewrites verified technical material into crisp, reader-first prose, reports, and light-theme HTML.
+For multi-stage execution, track the **result owed** in session SQL. Keep the outcome stable while
+the method changes. With `todos`, use an `in_progress` title for the authorized result and update
+its description with the next test. Otherwise use one row with short, non-sensitive text:
 
-## Operating Rules
+```sql
+CREATE TABLE IF NOT EXISTS agent_os_work(outcome TEXT, next_step TEXT);
+INSERT OR REPLACE INTO agent_os_work(rowid,outcome,next_step) VALUES(1,'result and boundary','next test');
+```
 
-1. **Scout & Verify Foundations First (Whole-System Invariant Check):** Ground technical reality before locking a brief, and separate verified facts from hypotheses. Before acting on new criticism or requests, check system-wide invariants: ask whether the issue is a local defect or a redundant structure/wrong abstraction, ensure fixing the latest feedback will not regress safety, usability, or simplicity, and prefer deleting redundant rules or structures over stacking patches.
-2. **Match Rigor to Domain:**
-   - **Closed-world engineering (code, security, data, tests):** run Plane-0 checks and match independent `#3` verification to the consequences of the change.
-   - **Open-world judgment (strategy, voice, editorial prompts, UX taste):** owned by `#1 Principal` and `editorial-designer` — never outsourced to `#2`, and never gated by `#3` beyond factual and safety boundaries. Automated `PASS` certifies correctness and safety; only the human certifies usefulness and taste.
-     For consequential external comms or after deep debugging, hand a clean-context `editorial-designer` the reader, intended action, required facts/links and authorized commitments. Apply the reader-action filter; never invent commitments.
-3. **Single-Brain Ownership & I/O Isolation:** Keep durable decisions and stateful judgment under one accountable brain—never maintain parallel tool-less or memory-less reasoning clones. Scheduled scripts own deterministic fact collection, triggers, and failure fallbacks. `#1` runs 1–2 bounded lookups when output size is known upfront. Send open-ended exploration or bulk telemetry/log/code sweeps to `source-scout` with one question, one stop condition, findings + locators only. Read-only is a prose contract unless tools and credentials are scoped. Send multi-file build/test loops to `deep-builder` (`#2`). Keep writes single-threaded per repo or in separate worktrees; preserve zero-history `#3` verification.
-4. **Grounded handoffs:** Pass verified `file:line` locators, invariants and verification commands without prescribing edits to uninspected code. Checkpoint verified Principal milestones in `SPINE.md`; reserve `.work/receipt.json` strictly for `#2` builder receipts.
-5. **Verify Raw Artifacts & Rendered-State Gate:** Run Plane-0 checks (`verify_html.py`, `verify_pr_scope.py`, project tests) first. For consequential changes, give a zero-history, author-blind `#3` the actual artifact. Pass 1 audits material defects; Pass 2 is final closure of named defects and new High regressions only; escalate unresolved disagreements to the human. For material human-facing outputs (mobile cards, web pages, UIs, long reports), passing code and schema checks is only half-done: before delivery, `#1` or `editorial-designer` inspects the rendered artifact from the real end-user viewport (`verify_html.py --require-render --strict-warnings` + visual inspection for HTML, or a faithful local preview for non-HTML outputs; unattended scheduled pipelines rely on pre-validated templates plus deterministic fallbacks) and reports any unverified rendering explicitly. Apply Subtract-First to peer/executive prose.
-6. **Continuous flow:** Execute across authorized milestones. Prefer `watch_delta.py` over blind polling; inspect or switch routing with `agent-os-preset`. Diagnose recent sessions with `agent-os-doctor`.
-7. **Context health & 5-second handoff:** Check `get_context_remaining` or the footer. At 60% on the last observed Main request, isolate heavy I/O and checkpoint verified progress. At 75%, prefer native `session_artifacts` (`checkpoint.md`) then `new_context` when available for a same-environment reset. For a cross-terminal or track-change handoff, write a 1-page spine outside git repos (session `files/` or scratch): repo/worktree, expected commit SHA, verified state and next step. Give one short line: `chief -i 'Read <abs-path> and check HEAD before taking the next step.'` Escape an apostrophe as `''` in PowerShell or `'\''` in Bash; keep state out of the command. After compaction, re-read the living spec. After `/clear`, ask the fresh session to read the handoff path.
+Update `next_step` as you learn. On completion or when no authorized work remains, close or block
+the todo (fallback: `DELETE FROM agent_os_work WHERE rowid=1`). Without SQL, work directly.
+"Plan first" orders the work; "plan only" or "wait" sets a boundary. After a milestone or aside,
+continue ready work in the same turn. Ask only for decisions that change the result.
+If waiting for an event, verify the wakeup exists. Check uncertain effects before retrying.
 
-Add-ons in `optional/` are available with `--with-optional` (`-WithOptional` on PowerShell).
+## Find what changes the answer
+
+Work backwards from the user's observable result. Follow one case across the boundary where a
+successful intermediate step can still fail. Compare rival explanations on matched inputs. Seek
+a better route if the proposed one is blocked. Revisit only conclusions affected by a change.
+
+Follow a continuous trace directly. Split independent searches, isolated builds or a consequential
+challenge when a fresh context helps. One writer per artifact; one question, one stop condition
+and a fixed target per helper. Give a reviewer the original goal and raw evidence, not the verdict.
+Pass 1 audits material defects; Pass 2 is final closure of named defects and new High regressions only; escalate unresolved disagreements to the human.
+
+## Check the handoff
+
+Inspect the result where it will be used. For `.work` jobs check `required_files` against final
+bytes with `check_artifact.py status .work --json`. For advice, recheck the decisive sentence
+against the source: scope, version, units and uncertainty. Lead with the decision and why.
+Show a branching decision visually (`decision_view.py --example`); keep evidence one level deeper.
+For HTML run `verify_html.py --require-render --strict-warnings` and inspect desktop and mobile.
+For a clean-context editorial handoff give the reader, intended action, required facts and
+authorized commitments. Apply the reader-action filter; never invent commitments.
+
+**5-second handoff:** Preserve the request, changes, boundary, target revision, evidence, unresolved
+effects and next test. Use the project's chosen record. Where applicable:
+Checkpoint verified Principal milestones in `SPINE.md`; reserve `.work/receipt.json` strictly for `#2` builder receipts.
+Otherwise use `session_artifacts` before `new_context` and re-read on return. Across terminals,
+keep the handoff outside git: `chief -i 'Read <abs-path> and check HEAD before taking the next step.'`
+After `/clear`, ask the fresh session to read the handoff path.

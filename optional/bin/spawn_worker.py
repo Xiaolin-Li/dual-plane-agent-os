@@ -153,12 +153,16 @@ def build_command(
     raise ValueError(f"Unsupported harness: {harness}")
 
 
-def compose_worker_prompt(brief_path: pathlib.Path, receipt_path: pathlib.Path) -> str:
+def compose_worker_prompt(brief_path: pathlib.Path, receipt_path: pathlib.Path, brief_sha256: str) -> str:
     return (
         f"Read the build brief at {brief_path} and execute it strictly within its stated work_dir and non_goals. "
+        f"Before building, verify the brief file bytes have SHA-256 {brief_sha256}; stop on mismatch. "
         f"Run all declared acceptance_checks against actual code/artifacts. "
+        "For required_files, list their exact relative paths in deliverables and record file_hashes "
+        "as [{\"path\":\"...\",\"sha256\":\"...\"}] from the final bytes. "
         f"Write a valid receipt JSON matching the Dual-Plane Artifact Contract to {receipt_path} "
-        f"(fields: mission_id, round, status, deliverables, commits_or_prs, checks_executed, verified_facts, open_unknowns, state_fingerprint)."
+        f"(fields: mission_id, round, status, deliverables, commits_or_prs, checks_executed, verified_facts, open_unknowns, state_fingerprint). "
+        f'Include "brief_sha256": "{brief_sha256}" for every status.'
     )
 
 
@@ -184,14 +188,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     brief_path = args.brief.resolve()
-    errors = check_artifact.validate_artifact("brief", brief_path)
-    if errors:
-        for e in errors:
+    try:
+        brief, brief_hash = check_artifact.read_artifact("brief", brief_path)
+        work_dir = check_artifact.resolve_work_dir(brief_path, brief["work_dir"])
+    except check_artifact.EvidenceProblem as exc:
+        for e in exc.errors:
             print(f"BRIEF ERROR: {e}", file=sys.stderr)
         return 1
 
-    brief = json.loads(brief_path.read_text(encoding="utf-8"))
-    work_dir = pathlib.Path(brief["work_dir"]).resolve()
     receipt_path = (args.receipt or (brief_path.parent / "receipt.json")).resolve()
     session_id = str(uuid.uuid4())
     harness = detect_harness(args.harness)
@@ -208,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
         effort = _clean_setting(args.effort)
         context_tier = None
 
-    prompt = compose_worker_prompt(brief_path, receipt_path)
+    prompt = compose_worker_prompt(brief_path, receipt_path, brief_hash)
     cmd = build_command(
         harness,
         prompt=prompt,
@@ -224,6 +228,7 @@ def main(argv: list[str] | None = None) -> int:
         "harness": harness,
         "work_dir": str(work_dir),
         "brief": str(brief_path),
+        "brief_sha256": brief_hash,
         "receipt": str(receipt_path),
         "command": cmd,
     }
@@ -247,18 +252,26 @@ def main(argv: list[str] | None = None) -> int:
         timeout=args.timeout,
         check=False,
     )
-    rec_errors = check_artifact.validate_artifact("receipt", receipt_path, expected_mission_id=brief["mission_id"])
+    evidence = check_artifact.evaluate_evidence(brief_path.parent, brief_path=brief_path, receipt_path=receipt_path,
+                                                expected_brief_sha256=brief_hash,
+                                                expected_work_dir=work_dir if brief.get("required_files") else None)
+    # This process owns builder handoff, not subsequent independent review.
+    completed = evidence["builder_status"] == "completed"
     summary = {
         "session_id": session_id,
         "worker_exit_code": proc.returncode,
-        "receipt_valid": len(rec_errors) == 0,
-        "receipt_errors": rec_errors,
+        "receipt_valid": evidence["builder_status"] is not None,
+        "receipt_accepted": completed,
+        "receipt_errors": [] if completed else evidence["reasons"],
+        "evidence_state": evidence["state"],
+        "evidence_binding": evidence["binding"],
+        "checked_files": evidence["checked_files"],
         "receipt_path": str(receipt_path),
     }
     if previous_receipt_backup is not None:
         summary["previous_receipt_backup"] = previous_receipt_backup
     print(json.dumps(summary, indent=2))
-    return 0 if (proc.returncode == 0 and len(rec_errors) == 0) else 1
+    return 0 if proc.returncode == 0 and completed else 1
 
 
 if __name__ == "__main__":

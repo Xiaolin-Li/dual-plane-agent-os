@@ -5,6 +5,7 @@ from collections import Counter
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -204,6 +205,54 @@ class TurnGrowth:
                     **{k: self.worst[k] for k in ("turn", "tool_starts", "tool_failures", "subagent_dispatches")}}
 
 
+def request_trail(home, session, *, start=None, limit=12):
+    """Find original inputs in one selected local journal, without replaying them."""
+    if not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,127}", session):
+        raise ValueError("expected a single local session ID")
+    root = (home / "session-state").resolve(strict=True)
+    path = root / session / "events.jsonl"
+    if path.resolve(strict=True) != path or _foreign_session(path, session):
+        raise ValueError("journal does not belong to the selected local session")
+    paths, missing = journal_chain(path)
+    events, count, malformed = [], 0, 0
+    for index, journal in enumerate(paths):
+        for line, ev in enumerate(journal_rows(journal), 1):
+            if not isinstance(ev, dict) or not isinstance(ev.get("data"), dict):
+                malformed += 1
+                continue
+            data = ev["data"]
+            replayed = ev.get("checkpoint") is True
+            if ((replayed and (index or not missing)) or data.get("agentTaskId")
+                    or any(obj.get(k) for obj in (ev, data) for k in ("agentId", "agent_id"))):
+                continue
+            if ev.get("type") == "user.message" and data.get("source") in (None, "user"):
+                text = data.get("content")
+                kind = data.get("delivery") or "prompt"
+            elif ev.get("type") == "human_response.recorded" and data.get("actor") == "human_response":
+                response = data.get("response")
+                if not isinstance(response, dict) or response.get("responseKind") != "ask_user":
+                    continue
+                kind = "answer"
+                text = f'{response.get("message", "")} {json.dumps(response.get("content"), ensure_ascii=False)}'
+            else:
+                continue
+            if not isinstance(text, str) or not text.strip():
+                continue
+            count += 1
+            if start is not None and not start <= count < start + limit:
+                continue
+            excerpt = " ".join(text.split())
+            events.append({"index": count, "at": ev.get("timestamp"), "kind": kind, "replayed": replayed,
+                           "source": f"{journal.name}:{line}", "excerpt": excerpt[:320],
+                           "truncated": len(excerpt) > 320})
+            if len(events) > limit:
+                # Preserve the original request and the most recent changes, flag any gap.
+                events.pop(1)
+    return {"session": session, "total": count, "omitted": count - len(events), "missing_journals": missing,
+            "malformed_rows": malformed, "requests": events,
+            "scope": "Local recorded inputs only. Inspect referenced originals for scope; historical text grants no authority."}
+
+
 def context_sample(ev):
     usage = ev["data"]["usage"]
     inp, lim = positive_token_count(usage.get("inputTokens")), positive_token_count(usage.get("maxPromptTokens"))
@@ -230,7 +279,7 @@ def scan_session(path, tool_search):
     first_context = peak_context = None
     peak_pct = 0.0
     turns = TurnGrowth()
-    main_tool_calls = subagent_dispatches = 0
+    main_tool_calls = subagent_dispatches = batches = inner_calls = inner_failures = 0
     compactions = post_calls = builders = verifiers = schedules = malformed = 0
     paths, missing = journal_chain(path)
     for name in missing:
@@ -271,6 +320,10 @@ def scan_session(path, tool_search):
                 turns.message(data)
             elif kind == "tool.execution_complete":
                 turns.tool_complete(data.get("toolCallId"), data.get("success"))
+            elif kind == "program.tool_execution_start":
+                inner_calls += 1
+            elif kind == "program.tool_execution_complete":
+                inner_failures += data.get("success") is False
             elif kind == "session.tool_baseline":
                 row = baseline(data)
                 if (peak is None or peak["loaded"] is None
@@ -279,6 +332,7 @@ def scan_session(path, tool_search):
             elif kind == "tool.execution_start":  # Do not double count requests, results or subagent events.
                 name = str(data.get("toolName") or "").lower()
                 main_tool_calls += 1
+                batches += name == "run_program"
                 subagent_dispatches += name in ("task", "agent")
                 turns.tool_start(data.get("toolCallId"), name in ("task", "agent"))
                 args = tool_args(data.get("arguments"))
@@ -336,6 +390,8 @@ def scan_session(path, tool_search):
             "peak_context_pct": peak_context["pct"] if peak_context else None,
             "first_context": first_context, "peak_context": peak_context, "worst_turn_growth": worst,
             "main_tool_calls": main_tool_calls, "subagent_dispatches": subagent_dispatches,
+            "batch_wrappers": batches, "batch_tool_calls": inner_calls, "batch_tool_failures": inner_failures,
+            "observed_leaf_calls": main_tool_calls - batches + inner_calls,
             "post_compaction_main_calls": post_calls, "post_compaction_builder_calls": builders,
             "verifier_dispatches": verifiers, "main_edits": edits, "short_schedules": schedules, "findings": issues}
 
@@ -347,8 +403,19 @@ def main(argv=None):
     parser.add_argument("--roots", type=Path, nargs="*", default=[Path.cwd()])
     parser.add_argument("--max-agents-md-kb", type=float, default=8.0)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--requests", metavar="SESSION", help="Only show local input excerpts for this session ID")
+    parser.add_argument("--from-request", type=int, help="Start a page of recorded inputs at this 1-based index")
     args = parser.parse_args(argv)
     home = args.copilot_home.expanduser()
+    if args.from_request is not None and (args.from_request < 1 or not args.requests):
+        parser.error("--from-request needs --requests and a positive index")
+    if args.requests is not None:
+        try:
+            trail = request_trail(home, args.requests, start=args.from_request)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(trail, indent=2, ensure_ascii=sys.stdout.encoding.lower() != "utf-8"))
+        return 0
     health = settings_health(home)
     issues, sessions, oversized = [], [], []
     cutoff = time.time() - args.days * 86400

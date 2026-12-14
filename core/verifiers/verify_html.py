@@ -301,23 +301,29 @@ def render_verify_html(
             page.goto(url, wait_until="load", timeout=15000)
             tabs = page.locator("[data-tab]")
             count = tabs.count()
-            for idx in range(count):
-                tabs.nth(idx).click(timeout=5000)
-            if count:
-                tabs.nth(0).click(timeout=5000)
+            def inspect_layout(name):
+                layout = page.evaluate(_LAYOUT)
+                if layout["brokenImgs"]:
+                    errors.append(f"[{name}] Broken rendered images: {layout['brokenImgs']}")
+                if layout["emptySvgs"]:
+                    errors.append(f"[{name}] {layout['emptySvgs']} SVG element(s) rendered with zero size.")
+                if layout["overflowX"] > 12:
+                    warnings.append(f"[{name}] Horizontal overflow detected ({layout['overflowX']}px wider than {width}px viewport).")
+                if label == "desktop" and max_height > 0 and layout["bodyHeight"] > max_height:
+                    warnings.append(f"[{name}] Excessively tall page ({layout['bodyHeight']}px > {max_height}px): "
+                                    "consider tabs or collapsible sections.")
+                return layout
 
-            layout = page.evaluate(_LAYOUT)
-            metrics[label] = layout
-            if layout["brokenImgs"]:
-                errors.append(f"[{label}] Broken rendered images: {layout['brokenImgs']}")
-            if layout["emptySvgs"]:
-                errors.append(f"[{label}] {layout['emptySvgs']} SVG element(s) rendered with zero size.")
-            if layout["overflowX"] > 12:
-                warnings.append(f"[{label}] Horizontal overflow detected ({layout['overflowX']}px wider than {width}px viewport).")
-            body_height = layout["bodyHeight"]
-            if label == "desktop" and max_height > 0 and body_height > max_height:
-                warnings.append(f"[desktop] Excessively tall page ({body_height}px > {max_height}px): "
-                                "consider tabs or collapsible sections.")
+            metrics[label] = inspect_layout(label)
+            if count:
+                tab_metrics = []
+                for idx in range(count):
+                    tab = tabs.nth(idx)
+                    tab.click(timeout=5000)
+                    tab_metrics.append(inspect_layout(f"{label} tab {tab.get_attribute('data-tab')}"))
+                metrics[label]["tabs"] = tab_metrics
+                page.reload(wait_until="load", timeout=15000)
+                page.evaluate("window.scrollTo({top: 0, left: 0, behavior: 'instant'})")
 
             shot = None
             if screenshot_dir is not None:
@@ -337,7 +343,8 @@ def render_verify_html(
                     screenshots.append(str(full))
                 except Exception as exc:
                     detail = (str(exc).splitlines() or [type(exc).__name__])[0]
-                    warnings.append(f"[desktop] Full-page screenshot failed/timed out (height={body_height}px): {detail}")
+                    height_px = metrics[label]["bodyHeight"]
+                    warnings.append(f"[desktop] Full-page screenshot failed/timed out (height={height_px}px): {detail}")
         except Exception as exc:
             errors.append(f"[{label}] Render check failed: {exc}")
         finally:

@@ -10,12 +10,23 @@
       "properties": {
         "mission_id": { "type": "string", "minLength": 1 },
         "created_utc": { "type": "string" },
+        "summary": { "type": "string" },
+        "round": { "type": "integer", "minimum": 1 },
+        "state_fingerprint": { "$ref": "#/$defs/state_fingerprint" },
+        "review_required": { "type": "boolean", "default": false },
         "outcome": { "type": "string", "minLength": 1 },
         "audience": { "type": "string" },
-        "work_dir": { "type": "string", "minLength": 1 },
+        "work_dir": {
+          "type": "string", "minLength": 1,
+          "description": "Relative to the brief's directory, or its parent for .work/brief.json. Use an absolute target for evidence outside the reviewed repository."
+        },
         "non_goals": { "type": "array", "items": { "type": "string" } },
         "grounded_sources": { "type": "array", "items": { "type": "string" } },
-        "acceptance_checks": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "acceptance_checks": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 },
+        "required_files": {
+          "description": "Files that must still match at delivery. Use exact work_dir-relative paths. Omit for advice or non-file work.",
+          "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 }
+        },
         "max_rounds": { "type": "integer", "minimum": 1, "maximum": 5 },
         "profile": { "type": "string" },
         "model": { "type": "string" }
@@ -29,16 +40,26 @@
         "mission_id": { "type": "string", "minLength": 1 },
         "round": { "type": "integer", "minimum": 1 },
         "completed_utc": { "type": "string" },
+        "summary": { "type": "string" },
         "status": { "type": "string", "enum": ["completed", "partial", "blocked"] },
         "deliverables": { "type": "array", "items": { "type": "string" } },
+        "file_hashes": {
+          "description": "Exact paths and SHA-256 of the required files after the checks ran.",
+          "type": "array",
+          "items": {
+            "type": "object", "required": ["path", "sha256"], "additionalProperties": false,
+            "properties": { "path": { "type": "string", "minLength": 1 }, "sha256": { "$ref": "#/$defs/file_sha256" } }
+          }
+        },
         "commits_or_prs": { "type": "array", "items": { "type": "string" } },
         "checks_executed": {
           "type": "array",
           "items": {
             "type": "object",
             "required": ["command", "exit_code"],
+            "additionalProperties": false,
             "properties": {
-              "command": { "type": "string" },
+              "command": { "type": "string", "minLength": 1 },
               "exit_code": { "type": "integer" },
               "summary": { "type": "string" }
             }
@@ -46,7 +67,14 @@
         },
         "verified_facts": { "type": "array", "items": { "type": "string" } },
         "open_unknowns": { "type": "array", "items": { "type": "string" } },
-        "state_fingerprint": { "type": "string" }
+        "state_fingerprint": { "$ref": "#/$defs/state_fingerprint" },
+        "brief_sha256": { "$ref": "#/$defs/file_sha256" }
+      },
+      "if": { "properties": { "status": { "const": "completed" } } },
+      "then": {
+        "properties": {
+          "checks_executed": { "minItems": 1, "items": { "properties": { "exit_code": { "const": 0 } } } }
+        }
       }
     },
     "verdict": {
@@ -57,13 +85,18 @@
         "mission_id": { "type": "string", "minLength": 1 },
         "round": { "type": "integer", "minimum": 1 },
         "evaluated_utc": { "type": "string" },
+        "summary": { "type": "string" },
+        "state_fingerprint": { "$ref": "#/$defs/state_fingerprint" },
+        "receipt_sha256": { "$ref": "#/$defs/file_sha256" },
         "status": { "type": "string", "enum": ["PASS", "REVISE", "ESCALATE"] },
-        "checks_run": { "type": "array", "items": { "type": "string" } },
+        "checks_run": { "type": "array", "items": { "type": "string", "minLength": 1 } },
         "defects": {
+          "description": "Open defects at the evaluated round.",
           "type": "array",
           "items": {
             "type": "object",
             "required": ["severity", "location", "issue", "fix"],
+            "additionalProperties": false,
             "properties": {
               "severity": { "type": "string", "enum": ["high", "medium", "low"] },
               "location": { "type": "string" },
@@ -73,7 +106,22 @@
           }
         },
         "residual_risks": { "type": "array", "items": { "type": "string" } }
+      },
+      "if": { "properties": { "status": { "const": "PASS" } } },
+      "then": {
+        "properties": {
+          "checks_run": { "minItems": 1 },
+          "defects": { "items": { "properties": { "severity": { "const": "low" } } } }
+        }
       }
+    },
+    "state_fingerprint": {
+      "description": "Opaque target revision. A receipt must echo the brief's fingerprint when declared; a verdict must match the receipt.",
+      "type": "string", "minLength": 1
+    },
+    "file_sha256": {
+      "description": "SHA-256 of the referenced file's exact bytes, including whitespace and line endings.",
+      "type": "string", "pattern": "^[a-fA-F0-9]{64}$"
     }
   }
 }
