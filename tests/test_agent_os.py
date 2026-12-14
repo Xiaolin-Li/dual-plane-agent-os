@@ -1243,6 +1243,56 @@ class TestSessionDoctor(unittest.TestCase):
             path.write_bytes(b"\n".join(map(record_bytes, rows)))
             return session_doctor.scan_session(path, True)
 
+    def test_background_return_is_not_completion_and_finding_stays_local(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td)
+            path = home / "session-state" / "one" / "events.jsonl"
+            path.parent.mkdir(parents=True)
+            def event(kind, key, **fields):
+                return {"type": kind, "data": {"toolCallId": key, **fields}}
+            task = event("tool.execution_start", "a", toolName="task",
+                         arguments={"agent_type": "source-scout", "prompt": "private"})
+            start = dict(event("subagent.started", "a"), agentId="worker")
+            stop = dict(event("subagent.completed", "a"), agentId="worker")
+            rows = [task, start, event("tool.execution_complete", "a", success=True),
+                    dict(task, agentId="worker"), dict(stop, agentId="other"),
+                    dict(stop, checkpoint=True), dict(event("assistant.message", "a", content="private"),
+                                                       agentId="worker"),
+                    event("tool.execution_start", "b", toolName="task"),
+                    event("tool.execution_complete", "b", success=False)]
+            path.write_bytes(b"\n".join(map(record_bytes, rows)))
+            trail = session_doctor.handoff_trail(home, "one")
+            self.assertEqual((trail["attempts"], trail["started"], trail["completed"]), (2, 1, 0))
+            self.assertTrue(trail["handoffs"][1]["dispatch_error"])
+            self.assertNotIn("private", str(trail))
+            path.replace(path.with_name("earlier.jsonl"))
+            link = {"type": "session.journal_link", "data": {"previousFile": "earlier.jsonl"}}
+            path.write_bytes(b"\n".join(map(record_bytes, [link, dict(task, checkpoint=True), stop])))
+            trail = session_doctor.handoff_trail(home, "one")
+            self.assertEqual((trail["attempts"], trail["completed"]), (2, 1))
+            self.assertEqual(trail["handoffs"][0]["last_message"], "earlier.jsonl:7")
+            self.assertEqual(trail["handoffs"][0]["completed"], "events.jsonl:3")
+
+    def test_later_correction_supersedes_a_completed_helpers_original_message(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td)
+            path = home / "session-state" / "one" / "events.jsonl"
+            path.parent.mkdir(parents=True)
+            rows = [{"type": "tool.execution_start", "data": {"toolCallId": "a", "toolName": "task"}},
+                    {"type": "subagent.started", "agentId": "x", "data": {"toolCallId": "a"}},
+                    {"type": "assistant.message", "agentId": "x", "data": {"content": "approved"}},
+                    {"type": "subagent.completed", "agentId": "x", "data": {"toolCallId": "a"}},
+                    {"type": "user.message", "agentId": "x", "data": {"content": "what about the old reader?"}}]
+            path.write_bytes(b"\n".join(map(record_bytes, rows)))
+            pending, = session_doctor.handoff_trail(home, "one")["handoffs"]
+            self.assertNotIn("last_message", pending)
+            rows.append({"type": "assistant.message", "agentId": "x", "data": {"content": "lost a field"}})
+            path.write_bytes(b"\n".join(map(record_bytes, rows)))
+            corrected, = session_doctor.handoff_trail(home, "one")["handoffs"]
+            self.assertEqual((corrected["initial_message"], corrected["follow_up"], corrected["last_message"]),
+                             ("events.jsonl:3", "events.jsonl:5", "events.jsonl:6"))
+            self.assertNotIn("lost a field", str(corrected))
+
     def test_request_trail_keeps_human_decisions_and_steering_outside_the_normal_scan(self):
         with tempfile.TemporaryDirectory() as td:
             home = pathlib.Path(td)
@@ -3174,6 +3224,30 @@ $env:AGENT_OS_ROLE='parent'; eng; chief
                 self.assertEqual(proc.stdout.splitlines(), ["builder", "unset", "builder", "parent"], cmd[0])
 
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell hosts")
+    def test_core_upgrade_preserves_existing_host_wrapper_calls(self):
+        script = """
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. "$env:LAUNCHERS/launchers.ps1"
+function host_chief { _agent_os_chief_args -UserArgs $args }
+host_chief --model custom -i 'one prompt'
+$cfg = _agent_os_read_role -Role 'deep-builder'
+if ($cfg.model) { throw 'Expected host model selection.' }
+'builder: ' + $cfg.effort + ' ' + $cfg.context
+"""
+        with tempfile.TemporaryDirectory() as td:
+            env = dict(os.environ, COPILOT_HOME=td, LAUNCHERS=str(REPO_ROOT / "core/launchers"),
+                       AGENT_OS_PRINCIPAL_MODEL="default-model", AGENT_OS_BUILDER_MODEL="inherit")
+            (pathlib.Path(td) / "settings.json").write_text(json.dumps({
+                "effortLevel": "inherit", "contextTier": "inherit",
+                "subagents": {"agents": {"deep-builder": {"effortLevel": "low", "contextTier": "default"}}}}))
+            for host in filter(None, (shutil.which("powershell"), shutil.which("pwsh"))):
+                with self.subTest(shell=host):
+                    out = subprocess.check_output([host, "-NoProfile", "-Command", script], cwd=td, env=env, text=True)
+                    self.assertEqual(out.splitlines(), ["--yolo", "--model", "custom", "-i",
+                                                        "one prompt", "builder: low default"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell hosts")
     def test_strict_mode_sparse_principal_and_role_settings(self):
         script = """
 Set-StrictMode -Version Latest
@@ -3219,6 +3293,52 @@ _agent_os_run_cli() { printf '%s\\n' "$@"; }
                                           cwd=td, env=env, check=True, text=True, capture_output=True)
                     self.assertIn("low", proc.stdout.splitlines())  # The settings reader actually ran.
                     self.assertEqual(len(list(cache.rglob("*.pyc"))), 0)
+
+    def test_builder_explicit_routing_wins_without_swallowing_prompt_arguments(self):
+        shells = [([bash_for_tests(), "-c"], """
+source "$LAUNCHERS/launchers.sh"
+_agent_os_run_cli() { printf '%s\\n' "$@"; }
+""")]
+        if os.name == "nt":
+            shells.extend(([host, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"], """
+. "$env:LAUNCHERS/launchers.ps1"
+function _agent_os_run_cli { param([string[]]$CliArgs) $CliArgs }
+""") for host in filter(None, [shutil.which("powershell"), shutil.which("pwsh")]))
+        with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td)
+            env = dict(os.environ, COPILOT_HOME=home.as_posix(), LAUNCHERS=(REPO_ROOT / "core/launchers").as_posix(),
+                       AGENT_OS_BUILDER_MODEL="parent-choice", AGENT_OS_PYTHON=pathlib.Path(sys.executable).as_posix())
+            role = {"model": "preset-choice", "effortLevel": "high", "contextTier": "default"}
+            settings = home / "settings.json"
+            settings.write_text(json.dumps({"subagents": {"agents": {"deep-builder": role}}}))
+            for cmd, script in shells:
+                with self.subTest(shell=cmd[0]):
+                    script += """eng --model next --reasoning-effort=low --context default -i 'one argument'
+eng '--' '--model'
+"""
+                    args = subprocess.check_output([*cmd, script], cwd=td, env=env, text=True)
+                    self.assertEqual(args.splitlines(), [
+                        "--yolo", "--model", "next", "--reasoning-effort=low", "--context", "default", "-i", "one argument",
+                        "--model", "parent-choice", "--reasoning-effort", "high", "--context", "default", "--yolo", "--", "--model"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows native argument handling")
+    def test_native_executable_receives_literal_prompts_and_quoted_delimiter(self):
+        with tempfile.TemporaryDirectory() as td:
+            probe = pathlib.Path(td) / "argv.py"
+            probe.write_text("import json,sys; print(json.dumps(sys.argv[1:]))\n")
+            # Use a native executable, not a function that accepts an unmodified array.
+            env = dict(os.environ, COPILOT_HOME=td, LAUNCHERS=str(REPO_ROOT / "core/launchers"),
+                       AGENT_OS_CLI=sys.executable, AGENT_OS_PYTHON=sys.executable, PROBE=str(probe))
+            script = r"""
+. "$env:LAUNCHERS/launchers.ps1"
+$values = @($env:PROBE, '-i', 'Which "exact" package?', '', 'folder name\', '\" ', '--', '--model', 'literal')
+_agent_os_run_cli -CliArgs $values
+"""
+            for host in filter(None, (shutil.which("powershell"), shutil.which("pwsh"))):
+                with self.subTest(shell=host):
+                    out = subprocess.check_output([host, "-NoProfile", "-Command", script], env=env, text=True)
+                    self.assertEqual(json.loads(out), ["-i", 'Which "exact" package?', "", "folder name\\",
+                                                       '\\" ', "--", "--model", "literal"])
 
     def test_chief_argv_and_preset_status_follow_top_level_routing(self):
         shells = [([bash_for_tests(), "-c"], """

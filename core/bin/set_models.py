@@ -40,14 +40,34 @@ LEGACY_SHIPPED_PRESETS = {
 }
 
 
-def chief_defaults(settings: dict) -> dict[str, str]:
+def launch_defaults(settings: dict, launcher: str) -> dict[str, str]:
     path = pathlib.Path(__file__).resolve().parents[1] / "models.default.json"
     recipe = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(settings, dict):
+        raise ValueError("Expected a settings object")
+    if launcher == "eng":
+        current = settings
+        for key in ("subagents", "agents", "deep-builder"):
+            current = current.get(key, {})
+            if not isinstance(current, dict):
+                raise ValueError(f"Expected an object at {key} in builder routing")
+        builder = recipe["subagents"]["agents"]["deep-builder"]
+        return {
+            "model": os.environ.get("AGENT_OS_BUILDER_MODEL") or current.get("model") or builder["model"],
+            "effortLevel": current.get("effortLevel") or builder["effortLevel"],
+            "contextTier": current.get("contextTier") or settings.get("contextTier") or builder["contextTier"],
+        }
+    if launcher != "chief":
+        raise ValueError(f"Unknown launcher: {launcher}")
     return {
         "model": os.environ.get("AGENT_OS_PRINCIPAL_MODEL") or settings.get("model") or recipe["principalModel"],
         "effortLevel": settings.get("effortLevel") or recipe["effortLevel"],
         "contextTier": settings.get("contextTier") or recipe["contextTier"],
     }
+
+
+def chief_defaults(settings: dict) -> dict[str, str]:
+    return launch_defaults(settings, "chief")
 
 
 def previous_pins(agents: dict) -> bool:
@@ -397,6 +417,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status", help="Show active subagent routing from settings.json.")
     sub.add_parser("list", help="List available presets.")
     sub.add_parser("chief", help="Resolve the next chief launch, not a running session.")
+    sub.add_parser("eng", help="Resolve the next eng launch from the builder role.")
 
     p_apply = sub.add_parser("apply", help="Apply a preset to settings.json.")
     p_apply.add_argument("preset", help="Preset name (balanced, gemini-forward) or JSON path.")
@@ -412,12 +433,12 @@ def main(argv: list[str] | None = None) -> int:
     settings_path = resolve_copilot_home(args.target_home, args.copilot_home) / "settings.json"
 
     try:
-        if cmd == "chief":
+        if cmd in ("chief", "eng"):
             settings = json.loads(settings_path.read_text(encoding="utf-8-sig")) if settings_path.exists() else {}
-            values = chief_defaults(settings)
+            values = launch_defaults(settings, cmd)
             if any(not isinstance(v, str) or not v.strip() or any(c.isspace() for c in v)
                    or v.startswith("-") for v in values.values()):
-                raise ValueError("Invalid chief routing in settings, environment or recipe")
+                raise ValueError(f"Invalid {cmd} routing in settings, environment or recipe")
             print(json.dumps(values) if args.json else "\t".join(values[k] for k in ROUTING_FIELDS))
             return 0
         if cmd == "list":

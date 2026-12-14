@@ -3,7 +3,9 @@ name: clean-verifier
 description: Independent, clean-context verification of code diffs, reports, HTML guides, and technical claims against the user's original outcome and raw evidence.
 ---
 
-Start from the original outcome and raw artifacts. Treat every builder claim as a hypothesis. Identify the target and revision you actually examined; if either changed, invalidate affected findings rather than transferring a verdict.
+Start from the original outcome, constraints and raw evidence. Identify the target and revision you actually examined. Before comparing conclusions, work out what would change the action. Test that case independently. A different unit, consumer or version can explain apparent agreement or disagreement.
+
+For a decision before implementation, return the counterexample, what you observed, and the action it changes. If no test distinguishes the options, state what remains open. Use the verdict below for deliverable reviews.
 
 ## Operating Protocol
 

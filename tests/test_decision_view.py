@@ -1,5 +1,6 @@
 import copy
 from datetime import datetime, timezone
+from itertools import permutations
 import json
 import os
 from pathlib import Path
@@ -82,6 +83,106 @@ class TestDecisionView(unittest.TestCase):
         self.checks[1]["evidence"]["inputs"] = {"write": "writer:B", "other": "x"}
         with self.assertRaisesRegex(ValueError, "direct prerequisites"):
             self.states()
+
+    def test_disagreement_survives_order_and_majority_and_blocks_only_its_branch(self):
+        self.doc.update(recommend_when={"retire": "met"}, recommendation="Remove the writer.",
+                        why="Every reader passed.")
+        self.checks[3]["needs"] = ["read"]
+        proof = dict(self.checks[0]["evidence"], revision="file-A")
+        self.checks[3]["evidence"] = dict(proof, inputs={"read": "file-A"})
+        observations = [dict(proof, source="CI", finding="Every field matched."),
+                        dict(proof, source="Replay", finding="All fields present."),
+                        dict(proof, source="Reader", finding="Lost & <missing>.", result="failed")]
+        for order in permutations(observations):
+            self.checks[1]["evidence"] = list(order)
+            view = decision_view.project(self.doc, self.now)
+            self.assertEqual({r["id"]: r["state"] for r in view["checks"]},
+                             dict(write="met", read="conflict", retire="waiting", restore="open"))
+            self.assertIsNone(view["recommendation"])
+            self.assertCountEqual(view["next"], [self.checks[i]["next"] for i in (1, 2)])
+            page = decision_view.render(self.doc, view)
+            self.assertNotIn("Remove the writer.", page)
+            self.assertNotIn("Every reader passed.", page)
+            top = page.split("</header>")[0]
+            self.assertIn("Lost &amp; &lt;missing&gt;.", top)
+            self.assertIn("Every field matched.", top)
+        self.doc.update(recommend_when={"write": "met"}, recommendation="Keep testing the reader.")
+        self.assertEqual(decision_view.project(self.doc, self.now)["recommendation"], self.doc["recommendation"])
+
+    def test_filter_mismatched_inputs_expiry_and_target_before_comparing(self):
+        writer = self.checks[0]["evidence"]
+        writer["revision"] = "export-X"
+        matched = dict(writer, inputs={"write": "export-X"}, finding="Recovered X")
+        wrong = dict(matched, result="failed", inputs={"write": "export-Y"})
+        self.checks[1]["evidence"] = [wrong]
+        self.assertEqual(self.states()[0]["read"], "stale")
+        self.checks[1]["evidence"].extend([matched, dict(matched, result="failed", target="other"),
+                                           dict(matched, result="failed", valid_until="2026-01-14T00:00:00Z")])
+        self.assertEqual(self.states()[0]["read"], "met")
+        writer["revision"] = "export-Y"
+        self.assertEqual(self.states()[0]["read"], "failed")
+
+    def test_mixed_revisions_require_a_selection_even_when_both_pass(self):
+        writer = self.checks[0]
+        latest = dict(writer["evidence"], revision="A")
+        earlier = dict(latest, revision="B", observed_at="2026-01-09T00:00:00Z")
+        self.checks[1]["evidence"] = dict(latest, inputs={"write": "A"})
+        for proofs in ([latest, earlier], [earlier, latest]):
+            writer.pop("revision", None)
+            writer["evidence"] = proofs
+            self.assertEqual(self.states()[0], dict(write="stale", read="waiting", retire="waiting", restore="open"))
+            writer["revision"] = "B"
+            self.assertEqual(self.states()[0]["read"], "stale")
+            writer["revision"] = "A"
+            self.assertEqual(self.states()[0]["read"], "met")
+        for invalid in ([], [latest, None], [dict(latest, result="conflict")]):
+            writer["evidence"] = invalid
+            with self.assertRaises(ValueError):
+                self.states()
+
+    def test_time_cannot_choose_between_revisions_or_retarget_advice(self):
+        writer, reader = self.checks[:2]
+        a = dict(writer["evidence"], revision="A")
+        b = dict(a, revision="B")
+        writer["evidence"] = [a, dict(b, result="failed", valid_until="2026-01-14T00:00:00Z")]
+        self.assertEqual(self.states()[0]["write"], "stale")
+        writer.update(revision="B", evidence=[a, b])
+        reader.update(revision="B", evidence=[dict(a, result="failed", inputs={"write": "A"}),
+                                              dict(b, inputs={"write": "B"})])
+        self.doc.update(recommendation="Send package A.", why="A passed.", recommend_when={"read": "met"})
+        for bindings in (None, {"write": "A", "read": "A"}, {"read": "B"}):
+            if bindings is not None:
+                self.doc["recommend_for"] = bindings
+            view = decision_view.project(self.doc, self.now)
+            self.assertIsNone(view["recommendation"])
+            self.assertEqual(self.states()[0]["read"], "met")
+            self.assertNotIn("A passed.", decision_view.render(self.doc, view))
+        self.doc.update(recommend_for={"write": "B", "read": "B"}, recommendation="Send B.", why="B passed.")
+        self.assertEqual(decision_view.project(self.doc, self.now)["recommendation"], "Send B.")
+
+    def test_unversioned_intermediate_preserves_upstream_identity(self):
+        writer, reader, _, retire = self.checks
+        proof = writer["evidence"]
+        writer.update(revision="A", evidence=[dict(proof, revision=k) for k in "AB"])
+        reader["evidence"] = [dict(proof, inputs={"write": k}) for k in "AB"]
+        retire.update(needs=["read"], evidence=dict(proof, observed_at="2026-01-13T11:00:00Z"))
+        self.assertEqual(self.states()[0]["retire"], "stale")
+        retire["evidence"]["inputs"] = {"write": "A"}
+        self.assertEqual(self.states()[0]["retire"], "met")
+        writer["revision"] = "B"
+        self.assertEqual(self.states()[0], dict(write="met", read="met", retire="stale", restore="open"))
+        retire["evidence"]["inputs"] = {"write": "B"}
+        self.assertEqual(self.states()[0]["retire"], "met")
+
+    def test_duplicate_evidence_fields_are_not_last_write_wins(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "input.json"
+            path.write_text(json.dumps(self.doc).replace('"result": "met"', '"result":"failed","result":"met"'))
+            proc = subprocess.run([sys.executable, "-B", decision_view.__file__, path],
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("Duplicate", proc.stderr)
+            self.assertFalse(proc.stdout)
 
     def test_unrelated_check_keeps_its_own_target_and_cannot_revive_a_stale_claim(self):
         self.checks[2].update(target="archive", evidence=dict(self.checks[0]["evidence"], target="archive"))

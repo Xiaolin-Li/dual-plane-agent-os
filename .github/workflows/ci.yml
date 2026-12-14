@@ -3,7 +3,11 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   verify:
@@ -34,3 +38,35 @@ jobs:
           bash -n core/launchers/launchers.sh
           bash -n packs/vm-ops/vm_preflight.sh
           bash -n packs/vm-ops/run_background.sh
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && !github.event.forced
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require an annotated stable tag on the verified main history
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git cat-file -t "$GITHUB_REF")" = tag
+          test "$(git rev-parse "${GITHUB_REF}^{commit}")" = "$(git rev-parse HEAD)"
+          git merge-base --is-ancestor HEAD origin/main
+      - name: Publish the tag notes and source archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          check_tag() {
+            local refs
+            refs=$(git ls-remote --exit-code origin "$GITHUB_REF" "${GITHUB_REF}^{}")
+            grep -Fqx "$(git rev-parse "$GITHUB_REF")"$'\t'"$GITHUB_REF" <<< "$refs"
+            grep -Fqx "$(git rev-parse HEAD)"$'\t'"${GITHUB_REF}^{}" <<< "$refs"
+          }
+          check_tag
+          gh release create "$GITHUB_REF_NAME" --verify-tag --notes-from-tag --title "Dual-Plane Agent OS $GITHUB_REF_NAME"
+          check_tag

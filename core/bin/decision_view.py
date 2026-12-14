@@ -36,10 +36,12 @@ EXAMPLE = {
 LABELS = {
     "en": ("Decision snapshot", "Reconsider when", "Can move now", "Dependencies", "Evidence", "After",
            "All listed conditions are met. Recheck the target before acting.",
-           {"met": "Met", "failed": "Failed", "open": "Open", "stale": "Recheck", "waiting": "Waiting"}),
+           {"met": "Met", "failed": "Failed", "open": "Open", "stale": "Recheck", "waiting": "Waiting",
+            "conflict": "Conflicting evidence"}),
     "zh": ("决策快照", "改变判断的条件", "现在可以推进", "依赖关系", "证据", "依赖",
            "所列条件已满足。执行前核对目标与授权。",
-           {"met": "已满足", "failed": "未通过", "open": "待验证", "stale": "需复验", "waiting": "等待前提"}),
+           {"met": "已满足", "failed": "未通过", "open": "待验证", "stale": "需复验", "waiting": "等待前提",
+            "conflict": "证据冲突"}),
 }
 
 
@@ -62,16 +64,38 @@ def instant(value):
     raise ValueError("timestamps require an explicit time zone")
 
 
-def changed_input(parent, inputs, observed):
-    key = parent["item"]["id"]
-    revision = parent["item"].get("evidence", {}).get("revision")
-    if revision is not None or key in inputs:
-        return inputs.get(key) != revision
-    return parent["observed"] is not None and parent["observed"] > observed
+def unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate JSON field; use an evidence list for multiple observations")
+    return obj
+
+
+def observation(proof, item, target, ancestors, required, parents, now):
+    key = item["id"]
+    fields(proof, ("target", "source", "finding", "observed_at", "result"), ("valid_until", "revision", "inputs"))
+    if "revision" in proof and (not isinstance(proof["revision"], str) or not proof["revision"].strip()):
+        raise ValueError(f"{key}: expected a non-empty revision")
+    inputs = proof.get("inputs", {})
+    if (not isinstance(inputs, dict) or inputs.keys() - ancestors
+            or not all(isinstance(v, str) and v.strip() for v in inputs.values())):
+        raise ValueError(f"{key}: inputs must map direct prerequisites or their ancestors to tested revisions")
+    if proof["result"] not in ("met", "failed"):
+        raise ValueError(f"{key}: evidence.result must be met or failed")
+    observed = instant(proof["observed_at"])
+    expires = instant(proof["valid_until"]) if "valid_until" in proof else None
+    if observed > now or (expires is not None and expires <= observed):
+        raise ValueError(f"{key}: invalid observation window")
+    current = (proof["target"] == target and inputs == required
+               and ("revision" not in item or proof.get("revision") == item["revision"])
+               and (expires is None or now < expires)
+               and not any(p["revision"] is None and p["observed"] and p["observed"] > observed for p in parents))
+    return observed, current
 
 
 def assess(doc, now):
-    fields(doc, ("question", "recommendation", "why", "reconsider", "target"), ("checks", "lang", "recommend_when"))
+    fields(doc, ("question", "recommendation", "why", "reconsider", "target"),
+           ("checks", "lang", "recommend_when", "recommend_for"))
     lang = doc.get("lang", "en")
     if not isinstance(lang, str) or lang not in LABELS:
         raise ValueError("lang must be en or zh")
@@ -79,10 +103,11 @@ def assess(doc, now):
         raise ValueError("checks must be a non-empty list")
     nodes = {}
     for item in doc["checks"]:
-        fields(item, ("id", "label", "next"), ("needs", "evidence", "target"))
+        fields(item, ("id", "label", "next"), ("needs", "evidence", "target", "revision"))
         key = item["id"]
-        if "target" in item and (not isinstance(item["target"], str) or not item["target"].strip()):
-            raise ValueError(f"{key}: expected a non-empty target")
+        for name in ("target", "revision"):
+            if name in item and (not isinstance(item[name], str) or not item[name].strip()):
+                raise ValueError(f"{key}: expected a non-empty {name}")
         if key in nodes:
             raise ValueError(f"duplicate check: {key}")
         parents = item.get("needs", [])
@@ -99,30 +124,38 @@ def assess(doc, now):
     for key in TopologicalSorter(graph).static_order():
         item = nodes[key]
         parents = [rows[p] for p in graph[key]]
-        state, observed = "open", None
-        if "evidence" in item:
-            proof = item["evidence"]
-            fields(proof, ("target", "source", "finding", "observed_at", "result"), ("valid_until", "revision", "inputs"))
-            if "revision" in proof and (not isinstance(proof["revision"], str) or not proof["revision"].strip()):
-                raise ValueError(f"{key}: expected a non-empty revision")
-            inputs = proof.get("inputs", {})
-            if (not isinstance(inputs, dict) or inputs.keys() - set(graph[key])
-                    or not all(isinstance(v, str) and v.strip() for v in inputs.values())):
-                raise ValueError(f"{key}: inputs must map direct prerequisites to their tested revisions")
-            state = proof["result"]
-            if state not in ("met", "failed"):
-                raise ValueError(f"{key}: evidence.result must be met or failed")
-            observed = instant(proof["observed_at"])
-            expires = instant(proof["valid_until"]) if "valid_until" in proof else None
-            if observed > now or (expires is not None and expires <= observed):
-                raise ValueError(f"{key}: invalid observation window")
-            if (proof["target"] != item.get("target", doc["target"]) or (expires is not None and expires <= now)
-                    or any(changed_input(p, inputs, observed) for p in parents)):
-                state = "stale"
-        observation = item.get("evidence", {}).get("result")
+        ancestors = set(graph[key]).union(*(p["ancestors"] for p in parents))
+        required = {p: rows[p]["revision"] for p in ancestors if rows[p]["revision"] is not None}
+        target = item.get("target", doc["target"])
+        proofs = item.get("evidence", [])
+        if not isinstance(proofs, list):
+            proofs = [proofs]
+        if "evidence" in item and not proofs:
+            raise ValueError(f"{key}: expected a non-empty evidence list")
+        current, times, revisions = [], [], set()
+        for proof in proofs:
+            stamp, applicable = observation(proof, item, target, ancestors, required, parents, now)
+            # Expiry invalidates a result; it cannot select a different version.
+            if proof["target"] == target:
+                revisions.add(proof.get("revision"))
+            if applicable:
+                current.append(proof)
+                times.append(stamp)
+        mixed = "revision" not in item and len(revisions) > 1
+        revision = item.get("revision")
+        if revision is None and len(revisions) == 1:
+            revision = next(iter(revisions))
+        results = {p["result"] for p in current or proofs}
+        recorded = next(iter(results)) if len(results) == 1 else None
+        state = "open"
+        if proofs:
+            state = "stale" if not current or mixed else (recorded or "conflict")
         if any(p["state"] != "met" for p in parents):
             state = "waiting"
-        rows[key] = {"state": state, "item": item, "observed": observed, "observed_result": observation,
+        rows[key] = {"state": state, "item": item, "observed": max(times, default=None),
+                     "observed_result": recorded, "revision": revision, "ancestors": ancestors,
+                     "current": current if state in ("met", "failed", "conflict") else [],
+                     "mixed_revisions": mixed,
                      "parents": [p["item"]["label"] for p in parents],
                      "level": 1 + max((p["level"] for p in parents), default=0)}
     return list(rows.values())
@@ -135,11 +168,22 @@ def project(doc, now):
     if (not isinstance(conditions, dict) or not conditions or conditions.keys() - states.keys()
             or any(s not in ("met", "failed", "open") for s in conditions.values())):
         raise ValueError("recommend_when needs named checks and expected states: met, failed or open")
-    unmet = [key for key, expected in conditions.items() if states[key] != expected]
+    relevant = set(conditions).union(*(r["ancestors"] for r in rows if r["item"]["id"] in conditions))
+    bindings = doc.get("recommend_for", {})
+    if (not isinstance(bindings, dict) or bindings.keys() - relevant
+            or not all(isinstance(v, str) and v.strip() for v in bindings.values())):
+        raise ValueError("recommend_for must map supporting checks or their ancestors to revisions")
+    mismatches = [r["item"]["id"] for r in rows if r["item"]["id"] in relevant
+                  and bindings.get(r["item"]["id"]) != r["revision"]]
+    unmet = [key for key, expected in conditions.items() if states[key] != expected or key in mismatches]
+    unmet.extend(key for key in mismatches if key not in conditions)
     return {"at": now.isoformat(timespec="seconds"), "target": doc["target"],
             "recommendation": None if unmet else doc["recommendation"], "unmet_conditions": unmet,
-            "next": [r["item"]["next"] for r in rows if r["state"] in ("open", "failed", "stale")],
+            "revision_mismatches": mismatches,
+            "next": [r["item"]["next"] for r in rows if r["state"] in ("open", "failed", "stale", "conflict")],
             "checks": [{"id": r["item"]["id"], "label": r["item"]["label"], "state": r["state"],
+                        "revision": r["revision"], "mixed_revisions": r["mixed_revisions"],
+                        "current": r["current"],
                         "level": r["level"], "parents": r["parents"], "observed_result": r["observed_result"]}
                        for r in rows]}
 
@@ -154,7 +198,7 @@ h3{font-size:17px;margin:6px 0}p{margin:8px 0}small{color:#4b6474}strong,summary
 summary{cursor:pointer}ol{padding-left:22px}li{margin:6px 0}
 .row{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:12px}
 .arrow{text-align:center;font-size:21px;color:#607a83;padding:6px 0}
-.met{color:#006459}.failed,.stale{color:#993b1f}.waiting{color:#506372}
+.met{color:#006459}.failed,.stale,.conflict{color:#993b1f}.waiting{color:#506372}
 details{border-top:1px solid #e0e9ed;margin-top:12px;padding-top:10px;font-size:14px}
 article{break-inside:avoid}summary:focus-visible{outline:2px solid #006459}
 """
@@ -169,12 +213,26 @@ def render(doc, view):
     if view["unmet_conditions"]:
         warning = ("以下条件与建议所需的前提不符，请重新判断。" if lang == "zh" else
                    "Recommendation withheld. Reassess these conditions:")
-        reasons = [f'{escape(r["label"])}: {states[r["state"]]}' for r in view["checks"]
-                   if r["id"] in view["unmet_conditions"]]
+        reasons = []
+        for row in view["checks"]:
+            if row["id"] in view["unmet_conditions"]:
+                reason = states[row["state"]]
+                if row["id"] in view["revision_mismatches"]:
+                    reason = "建议与当前版本未绑定" if lang == "zh" else "Advice not bound to this revision"
+                reasons.append(f'{escape(row["label"])}: {reason}')
         decision = f'<strong class="stale">{warning}</strong><p>{" · ".join(reasons)}</p>'
     else:
         decision = (f'<strong>{escape(view["recommendation"])}</strong><p>{escape(doc["why"])}</p>'
                     f'<p>{reconsider}: {escape(doc["reconsider"])}</p>')
+    for row in view["checks"]:
+        if row["state"] == "conflict":
+            decision += f'<p class="conflict"><b>{states["conflict"]}: {escape(row["label"])}</b></p>'
+            for proof in row["current"]:
+                decision += (f'<p><b class="{proof["result"]}">{states[proof["result"]]}</b> · '
+                             f'{escape(proof["finding"])} <small>({escape(proof["source"])})</small></p>')
+        elif row["mixed_revisions"]:
+            hint = "请指定要验证的版本" if lang == "zh" else "Select the revision to check"
+            decision += f'<p class="stale">{hint}: {escape(row["label"])}</p>'
     output = [f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8">'
               '<meta name="viewport" content="width=device-width,initial-scale=1">'
               f'<title>{question}</title><style>{STYLE}</style></head><body><main><header>'
@@ -209,11 +267,15 @@ def render(doc, view):
                 output.append(f'<p>{observed_label}: <b class="{observed}">{states[observed]}</b></p>')
             if state == "waiting":
                 output.append(f'<p>{escape(item["next"])}</p>')
-            if "evidence" in item:
-                proof = item["evidence"]
+            proofs = item.get("evidence", [])
+            for proof in proofs if isinstance(proofs, list) else [proofs]:
                 window = proof["observed_at"] + (" → " + proof["valid_until"] if "valid_until" in proof else "")
-                output.append(f'<details><summary>{evidence}</summary><p>{escape(proof["finding"])}</p>'
-                              f'<small>{escape(proof["target"])} · {escape(window)}<br>'
+                target = proof["target"] + (" · " + proof["revision"] if "revision" in proof else "")
+                result = states[proof["result"]]
+                if proof not in row["current"]:
+                    result += " · " + ("未采用" if lang == "zh" else "Not applied")
+                output.append(f'<details><summary>{evidence} · {result}</summary><p>{escape(proof["finding"])}</p>'
+                              f'<small>{escape(target)} · {escape(window)}<br>'
                               f'{escape(proof["source"])}</small></details>')
             output.append("</article>")
         output.append("</div>")
@@ -234,7 +296,7 @@ def main(argv=None):
     if not args.input or (args.html and args.input.resolve() == args.html.resolve()):
         parser.error("supply an input file and a distinct optional --html path")
     try:
-        doc = json.loads(args.input.read_text(encoding="utf-8-sig"))
+        doc = json.loads(args.input.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
         view = project(doc, datetime.now(timezone.utc))
         if args.html:
             page = render(doc, view)

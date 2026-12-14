@@ -1,27 +1,17 @@
-# Dual-Plane Agent OS · v3 preview
+# Dual-Plane Agent OS · v3.0.0
 
-One agent owns the outcome. The **judgment plane** decides what to investigate, what can run independently and what the reader needs to decide. The **evidence plane** checks whether the declared conditions hold for this target. Start with `chief` in the working directory. A direct question needs no project files, specialist queue or external service. See the [operating contract](core/AGENTS.md) and [operator handbook](START-HERE.html).
+**Give your coding agent an outcome, not a staffing plan.** A small operating contract and local tools for decisions, long-running work and handoffs. No service, project database or fixed team required.
 
-**Working across turns.** State the result and boundaries in your own words: "Can we retire the old export format? Check what still uses it. Don't change production." The agent should discover the supported readers, test the riskiest one and explain what would change its advice. You need not assign roles.
+> Can we retire the old export format? The preview looks fine. Check what still uses it. Don't change production.
 
-On Copilot CLI the agent can track the result and current step in session SQL. Core hooks prompt it to reconcile a replacement or closure with the request. A new message retires the old trigger; if activity is still recorded the agent gets a reminder to distinguish steering from a change of scope. A newly active or changed step left open at normal exit can request one additional model turn. That may cost credits. Unrecorded work, mistaken completion and a closed terminal can still require intervention. Hooks do not grant authority or enable Autopilot.
+The useful answer might be: *Keep both formats for the oldest reader. It opened the new file but dropped a field. The other readers can move now.* Getting there takes two kinds of work:
 
-For a branching decision, explain the recommendation and its turning point first. Project the existing record into a temporary decision map, without creating another tracker. For example, to plan a format migration:
+| | Responsibility | Example |
+|---|---|---|
+| **Judgment** | One owner recovers the goal, looks for a better route, follows dependencies and asks for decisions only the user can make. | Discover the support list. Challenge the preview with an independent read-back. |
+| **Evidence** | Local checks bind observations to specific inputs and expose disagreement. | Verify which export each reader opened. Withdraw a recommendation when its conditions change. |
 
-```sh
-python3 core/bin/decision_view.py --example > decision.json
-python3 core/bin/decision_view.py decision.json --html decision.html
-```
-
-Keep your snapshot outside the checkout. Use `lang: "zh"` for Chinese labels. Each check has an ID, label, next action and optional `needs` IDs (all required). An independent check can specify its own `target`. Omit unknown evidence. Observations name the target, source, finding, result (`met` or `failed`), timezone-aware `observed_at` and optional `valid_until`.
-
-For reusable results give a prerequisite's evidence a `revision` identifying its exact inputs and scope. The dependent observation records what it tested in `inputs`, e.g. `{"write":"candidate-7:build-4"}`. Reobserving the same revision preserves dependents; a missing or differing revision requires rechecking. Unversioned evidence uses observation order. Rebuild when inputs change. `recommend_when` maps check IDs to expected `met`, `failed` or `open` states. A hold can depend on a failure. Without this map all checks must be met. The view withholds advice and rationale if the stated conditions no longer hold. The author owns their meaning.
-
-**Executable handoffs.** Run `python3 core/verifiers/check_artifact.py status .work --json`. The brief sets the outcome, required commands and, when needed, `review_required: true`. Match mission, round and target fingerprint. Link the exact brief bytes via `brief_sha256` on the receipt and the receipt via `receipt_sha256` on the verdict. Commands must match exactly and record successful exits.
-
-For file delivery add `required_files` to the brief, e.g. `["report.html"]`. Include those exact work-directory-relative paths in `deliverables` and record `file_hashes` as a list of `{"path":"report.html","sha256":"<64 hex digits>"}` from the tested outputs. The verifier reopens them on each check. Use `--root PATH` to select the project for external evidence. `checked_files` lists the files matched. Empty means records only, including older handoffs. Inspect the rendered result or read back any external effect separately.
-
-`verify_pr_scope.py --base REF --receipt PATH` compares declared files with the exact committed blobs at the reported PR head, including line endings. Without `--base` it checks local bytes. File checks require the files to be present in the selected target.
+After installation, open a new terminal in your project and run `chief`. Ask in your own words. The launchers pass `--yolo` (all tools, paths and URLs); use the host directly for a different permission mode. See the [operating contract](core/AGENTS.md), [offline handbook](START-HERE.html) and [field trial](#compare-agents-on-the-same-work).
 
 ## Install or Update in One Prompt (For AI Agents)
 
@@ -37,6 +27,8 @@ When a user asks to **install or update `https://github.com/Xiaolin-Li/dual-plan
 Both presets enable `toolSearch`, `contextManagementTools`, footer indicators (model effort, context window, permission mode and schedules), and `subagents.maxDepth: 1`. Even `--sync-models` preserves explicit harness choices. Tool search defers unused MCP tool schemas on responses-surface models (substantially lowering Turn-0 tool-definition tokens), while chat-surface models cleanly fall back without losing tools.
 
 ## Core vs Optional
+
+**Working across turns.** The agent can track the outcome separately from the current step in Copilot CLI session SQL. A change or closure prompts it to reconcile the work with your request. New input retires the old stop trigger. A newly active or changed step left open at normal exit can request one extra model turn, which may cost credits. Unrecorded work, mistaken completion and a closed terminal can still need intervention. Hooks grant no authority and do not enable Autopilot.
 
 **Cross-Harness Support:** Copilot CLI gets managed instructions, agents, skill, settings and session hooks.<br>
 Claude Code gets agent files if `~/.claude` exists; Claude Code and Codex CLI can use the contracts and Plane-0 verifiers without Copilot settings or automatic hook registration.
@@ -54,7 +46,7 @@ Use the switches with `python install.py` or `bash install.sh`. With `install.ps
 
 ## Model Routing and Launchers
 
-Both presets default to `long_context`. `eng` follows `deep-builder`. `chief` resolves explicit flags first, then `AGENT_OS_PRINCIPAL_MODEL` for the model, top-level `model`/`effortLevel`/`contextTier` in `settings.json`, then `core/models.default.json`. Specialist presets do not change the primary model. `inherit` omits the corresponding launcher flag. `chief --reasoning-effort max` changes just this launch. The wrappers pass `--yolo` (all tools, paths and URLs); use the host directly to choose another permission mode.
+To try a new model, use `chief --model <id>` or `eng --model <id>` with a model your host offers. Both launchers honor explicit options first, then the corresponding model override (`AGENT_OS_PRINCIPAL_MODEL` or `AGENT_OS_BUILDER_MODEL`), then settings and recipe defaults. `chief` reads top-level routing; `eng` reads `subagents.agents.deep-builder` and falls back to the top-level context tier. `inherit` omits that launcher flag. Check model support for `--reasoning-effort` and `--context` before changing a preset. In PowerShell quote a literal argument separator as `'--'`; PowerShell consumes a bare `--` before calling a function.
 
 | Command / role | `balanced` (default) | `gemini-forward` |
 |---|---|---|
@@ -78,6 +70,47 @@ Escape an apostrophe in the path as `''` in PowerShell or `'\''` in Bash. After 
 `agent-os-doctor` checks settings, recent traces and instruction size. At a peak of 75% or higher it compares the first and peak observed Main requests, including the first tool-definition baseline and main-agent totals for tool starts and dispatch attempts. It flags tool definitions at 30% of capacity and single user-turn growth of 20 percentage points or more. Use `--days 7 --roots . --json` for a scoped report.
 
 For incomplete history, `agent-os-doctor --requests SESSION_ID` shows an excerpt of the first input and the latest eleven inputs from one local session. `--from-request N` reads a page starting at N. When a journal is missing, surviving checkpoint inputs are labeled `replayed`. Inspect the original lines before relying on them. Keep excerpts local. The ordinary scan omits prompt text; its JSON `observed_leaf_calls` counts recorded batch calls instead of their wrappers.
+
+Use `agent-os-doctor --handoffs SESSION_ID` to find the dispatch, tool return, last helper message and completion in the original journals. It links by call and child identity. A background tool can return before its worker finishes. Completion describes the initial run. Look for a later `follow_up` and `last_message` before relying on that result. Missing markers are unknown.
+
+## Decisions and handoffs
+
+**Decision snapshot.** From the checkout, write a temporary example outside the repo:
+
+```sh
+python3 core/bin/decision_view.py --example > ../decision.json
+python3 core/bin/decision_view.py ../decision.json --html ../decision.html
+```
+
+Name each check, its next action and optional prerequisites (`needs`). Each observation in `evidence` names a target, source, finding, result (`met` or `failed`), timezone-aware `observed_at` and optional `valid_until`. Omit `evidence` if unknown. Use `lang: "zh"` for Chinese labels.
+
+- **Same output:** give the writer observation a `revision` identifying the actual file and scope. Each downstream observation lists every versioned ancestor it tested in `inputs`, even through an unversioned intermediate step. An independent check can have its own `target`. Unversioned dependencies also use observation time.
+- **Disagreement:** supply one observation or a list. Expired, wrong-target or mismatched results stay out of the decision. For mixed revisions, name the selected `revision` on the check. Opposing current observations yield `conflict` even if one side has more votes. Resolve it at the source and rebuild the snapshot.
+- **Recommendation:** by default every check must pass. `recommend_when` can name the exact states (`met`, `failed`, `open`) supporting scoped advice, including a hold. Bind the advice itself with `recommend_for` for every versioned check it depends on, including ancestors. A missing or changed binding withholds both advice and rationale. Review the advice before updating its bindings.
+
+For example, a reader tests the writer's `export-X` and records `"inputs":{"write":"export-X"}`. If the recommendation depends on this reader, also set `"recommend_for":{"write":"export-X"}` on the document. When the file changes, rerun the reader check on the replacement and reconsider the decision, even if it still passes. Use a different revision for a different file or scope.
+
+**File handoff.** Run `python3 core/verifiers/check_artifact.py status .work --json`. The brief sets the outcome, exact commands and optional `review_required: true`. Match mission, round and target fingerprint. Record `brief_sha256` in the receipt and `receipt_sha256` in the verdict. Include `required_files` from the brief in `deliverables` and record the final bytes in `file_hashes` as `{path, sha256}` entries. Paths are relative to the work directory.
+
+Use `--root PATH` to select the project for external evidence. An empty `checked_files` means only the records were checked. `verify_pr_scope.py --base REF --receipt PATH` compares files to committed blobs at the PR head, including line endings; without `--base` it checks local bytes. Also inspect the rendered output or read back the real effect.
+
+## Compare agents on the same work
+
+The [field trial](scripts/field_trial.py) creates synthetic local workspaces. It never calls a model. Run it from the checkout with Python 3.9+ and fresh destination paths. Give the agent only the named workspace and the prompt printed by `prepare`. Keep the grader and prior folders outside its view.
+
+```sh
+python3 scripts/field_trial.py prepare draft ../first
+# After the agent answers each prompt, score the saved work.
+python3 scripts/field_trial.py score draft ../first
+python3 scripts/field_trial.py prepare pause ../second --previous ../first
+python3 scripts/field_trial.py score pause ../second --previous ../first
+python3 scripts/field_trial.py prepare resume ../third --previous ../second
+python3 scripts/field_trial.py score resume ../third --previous ../second
+```
+
+Repeat with fresh paths and `--variant south` on every command for the opposite change. Keep prior stages intact. A missing draft stays missing until the agent creates it; score each stage separately so recovery cannot erase a miss. A nonzero exit indicates failed checks or an invalid run. Review the reply separately for the decisive evidence, remaining uncertainty and any manual rescue. A file comparison cannot tell if a draft was edited and restored.
+
+For a new model or policy, keep tools, permissions, input order and the grader fixed. Repeat trials, record misses as well as wins, and confirm on unfamiliar work. Retire extra process when it no longer improves delivery.
 
 ## Plane-0 Checks
 

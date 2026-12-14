@@ -36,10 +36,11 @@ _agent_os_python() {
 _agent_os_launcher_file="${BASH_SOURCE[0]:-$0}"
 _agent_os_model_script="$(cd "$(dirname "$_agent_os_launcher_file")" && pwd)/../bin/set_models.py"
 
-chief() {
-  local parsed m eff ctx arg
+_agent_os_launch() {
+  local launcher="$1" parsed m eff ctx arg
+  shift
   local -a cli_args=()
-  parsed="$("$(_agent_os_python)" -B "$_agent_os_model_script" chief)" || return 1
+  parsed="$("$(_agent_os_python)" -B "$_agent_os_model_script" "$launcher")" || return 1
   IFS=$'\t' read -r m eff ctx <<< "${parsed%$'\r'}"
   for arg in "$@"; do
     case "$arg" in
@@ -55,48 +56,8 @@ chief() {
   _agent_os_run_cli "${cli_args[@]}" --yolo "$@"
 }
 
-# Plane 2 Deep Builder (#2): follows deep-builder routing in ~/.copilot/settings.json
-eng() {
-  local py copilot_home settings_file parsed m eff ctx
-  py="$(_agent_os_python)"
-  copilot_home="${COPILOT_HOME:-$HOME/.copilot}"
-  settings_file="$copilot_home/settings.json"
-  m="gpt-6.2-astra"
-  eff="xhigh"
-  ctx="long_context"
-
-  if [ -f "$settings_file" ] && command -v "$py" >/dev/null 2>&1; then
-    parsed="$("$py" -B - "$settings_file" <<'PY' 2>/dev/null || true
-import json, pathlib, sys
-p = pathlib.Path(sys.argv[1])
-d = json.loads(p.read_text(encoding="utf-8-sig"))
-a = ((d.get("subagents") or {}).get("agents") or {}).get("deep-builder") or {}
-def norm(v, fb):
-    if v == "inherit": return ""
-    return v.strip() if isinstance(v, str) and v.strip() else fb
-print("M=" + norm(a.get("model"), "gpt-6.2-astra"))
-print("E=" + norm(a.get("effortLevel"), "xhigh"))
-print("C=" + norm(a.get("contextTier"), norm(d.get("contextTier"), "long_context")))
-PY
-)"
-    if [ -n "$parsed" ]; then
-      m="$(printf '%s\n' "$parsed" | sed -n 's/^M=//p')"
-      eff="$(printf '%s\n' "$parsed" | sed -n 's/^E=//p')"
-      ctx="$(printf '%s\n' "$parsed" | sed -n 's/^C=//p')"
-    fi
-  fi
-
-  if [ -n "${AGENT_OS_BUILDER_MODEL:-}" ]; then
-    m="$AGENT_OS_BUILDER_MODEL"
-  fi
-
-  local cli_args=()
-  [ -n "$m" ] && cli_args+=(--model "$m")
-  [ -n "$eff" ] && cli_args+=(--reasoning-effort "$eff")
-  [ -n "$ctx" ] && cli_args+=(--context "$ctx")
-  cli_args+=(--yolo "$@")
-  AGENT_OS_ROLE=builder _agent_os_run_cli "${cli_args[@]}"
-}
+chief() { _agent_os_launch chief "$@"; }
+eng() { AGENT_OS_ROLE=builder _agent_os_launch eng "$@"; }
 
 # Inspect or switch Dual-Plane Agent OS model presets (updates ~/.copilot/settings.json cleanly)
 agent-os-preset() {

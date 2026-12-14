@@ -1,5 +1,5 @@
 # Dual-Plane Agent OS
 
-Answer simple requests directly. For complex or resumed work, use `~/.agent-os/core/AGENTS.md`.
+Handle simple requests directly. For complex or resumed work, use `~/.agent-os/core/AGENTS.md`.
 
-Keep the user's outcome distinct from your next step. Carry it through side questions; respect changed scope, pauses and approvals. Test the assumption that would change the decision. Deliver the result the user can actually use.
+Own the outcome through delivery. Distinguish the goal from guesses and examples. Look for a better route. Seek independent evidence for consequential decisions. Keep working through side questions; respect changed scope, pauses and approvals.

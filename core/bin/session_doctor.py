@@ -205,15 +205,76 @@ class TurnGrowth:
                     **{k: self.worst[k] for k in ("turn", "tool_starts", "tool_failures", "subagent_dispatches")}}
 
 
-def request_trail(home, session, *, start=None, limit=12):
-    """Find original inputs in one selected local journal, without replaying them."""
+def local_journals(home, session):
     if not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,127}", session):
         raise ValueError("expected a single local session ID")
     root = (home / "session-state").resolve(strict=True)
     path = root / session / "events.jsonl"
     if path.resolve(strict=True) != path or _foreign_session(path, session):
         raise ValueError("journal does not belong to the selected local session")
-    paths, missing = journal_chain(path)
+    return journal_chain(path)
+
+
+def handoff_trail(home, session):
+    """Locate observed child work without copying messages or inferring acceptance."""
+    paths, missing = local_journals(home, session)
+    attempts, calls, workers = [], {}, {}
+    malformed = 0
+    for journal in paths:
+        for line, event in enumerate(journal_rows(journal), 1):
+            if not isinstance(event, dict) or not isinstance(event.get("data"), dict):
+                malformed += 1
+                continue
+            if event.get("checkpoint") or event.get("isReplay"):
+                continue
+            kind, data = event.get("type"), event["data"]
+            child = (event.get("agentId") or event.get("agent_id") or
+                     data.get("agentId") or data.get("agent_id"))
+            if child is not None and not isinstance(child, str):
+                malformed += 1
+                continue
+            if child in workers and kind in ("assistant.message", "user.message") and data.get("content"):
+                row = workers[child]
+                where = f"{journal.name}:{line}"
+                if "completed" in row:
+                    row.setdefault("initial_message", row.get("last_message"))
+                    if kind == "user.message":
+                        row["follow_up"] = where
+                        row.pop("last_message", None)
+                if kind == "assistant.message":
+                    row["last_message"] = where
+                continue
+            key = data.get("toolCallId")
+            identified = isinstance(key, str) and bool(key)
+            if kind == "tool.execution_start" and not child and data.get("toolName") in ("task", "agent"):
+                args = tool_args(data.get("arguments"))
+                role = args.get("agent_type") or args.get("subagent_type")
+                attempt = {"dispatch": f"{journal.name}:{line}", "role": role if isinstance(role, str) else None}
+                attempts.append(attempt)
+                if identified:
+                    calls[key] = attempt
+            elif identified and key in calls:
+                row = calls[key]
+                if kind == "tool.execution_complete" and not child:
+                    row["return"] = f"{journal.name}:{line}"
+                    if data.get("success") is False:
+                        row["dispatch_error"] = True
+                elif kind == "subagent.started" and child and "started" not in row:
+                    row["started"] = f"{journal.name}:{line}"
+                    workers[child] = row
+                elif kind == "subagent.completed" and child and workers.get(child) is row:
+                    row.setdefault("completed", f"{journal.name}:{line}")
+    return {"session": session, "missing_journals": missing, "malformed_rows": malformed,
+            "attempts": len(attempts), "started": sum("started" in r for r in attempts),
+            "completed": sum("completed" in r for r in attempts), "handoffs": attempts,
+            "scope": "Recorded main dispatches only. A tool return can precede child completion. "
+                     "Completed counts the initial run. Check follow-ups and the latest message for corrections. "
+                     "Missing events are unknown; completion is not approval."}
+
+
+def request_trail(home, session, *, start=None, limit=12):
+    """Find original inputs in one selected local journal, without replaying them."""
+    paths, missing = local_journals(home, session)
     events, count, malformed = [], 0, 0
     for index, journal in enumerate(paths):
         for line, ev in enumerate(journal_rows(journal), 1):
@@ -403,15 +464,18 @@ def main(argv=None):
     parser.add_argument("--roots", type=Path, nargs="*", default=[Path.cwd()])
     parser.add_argument("--max-agents-md-kb", type=float, default=8.0)
     parser.add_argument("--json", action="store_true")
-    parser.add_argument("--requests", metavar="SESSION", help="Only show local input excerpts for this session ID")
+    trail_mode = parser.add_mutually_exclusive_group()
+    trail_mode.add_argument("--requests", metavar="SESSION", help="Show local input excerpts for this session ID")
+    trail_mode.add_argument("--handoffs", metavar="SESSION", help="Locate helper attempts, results and completions")
     parser.add_argument("--from-request", type=int, help="Start a page of recorded inputs at this 1-based index")
     args = parser.parse_args(argv)
     home = args.copilot_home.expanduser()
     if args.from_request is not None and (args.from_request < 1 or not args.requests):
         parser.error("--from-request needs --requests and a positive index")
-    if args.requests is not None:
+    if args.requests is not None or args.handoffs is not None:
         try:
-            trail = request_trail(home, args.requests, start=args.from_request)
+            trail = (handoff_trail(home, args.handoffs) if args.handoffs is not None else
+                     request_trail(home, args.requests, start=args.from_request))
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
         print(json.dumps(trail, indent=2, ensure_ascii=sys.stdout.encoding.lower() != "utf-8"))

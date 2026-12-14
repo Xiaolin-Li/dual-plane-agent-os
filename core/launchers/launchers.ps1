@@ -2,6 +2,23 @@
 # Dot-sourced from $PROFILE by install.ps1. Compatible with Windows PowerShell 5.1 and PowerShell 7+.
 # Override defaults via env vars: AGENT_OS_PRINCIPAL_MODEL, AGENT_OS_BUILDER_MODEL, AGENT_OS_CLI.
 
+function _agent_os_native_args {
+  param([string]$Command, [string[]]$CliArgs)
+  if ($PSVersionTable.PSVersion -ge [version]'7.3' -and $PSNativeCommandArgumentPassing -ne 'Legacy') {
+    return $CliArgs
+  }
+  $target = Get-Command -Name $Command -ErrorAction Stop | Select-Object -First 1
+  if ($target.CommandType -ne 'Application' -or $target.Extension -ne '.exe') { return $CliArgs }
+  # Legacy PowerShell flattens argv. Protect empty strings, quotes and trailing
+  # backslashes without adding quoting characters to PowerShell function calls.
+  foreach ($arg in $CliArgs) {
+    if ($arg -eq '') { '""' }
+    elseif ($PSVersionTable.PSVersion.Major -eq 5 -and $arg -match '\s') {
+      '"' + ($arg -replace '(\\*)"', '$1$1""' -replace '(\\+)\z', '$1$1') + '"'
+    } else { $arg -replace '(\\*)"', '$1$1\"' }
+  }
+}
+
 function _agent_os_run_cli {
   param([string[]]$CliArgs)
   $cli = if ($env:AGENT_OS_CLI) { $env:AGENT_OS_CLI } else { 'copilot' }
@@ -9,8 +26,10 @@ function _agent_os_run_cli {
     $parts = $cli -split '\s+'
     $exe = $parts[0]
     $prefix = $parts[1..($parts.Length - 1)]
+    $CliArgs = @(_agent_os_native_args $exe $CliArgs)
     & $exe @prefix -- @CliArgs
   } else {
+    $CliArgs = @(_agent_os_native_args $cli $CliArgs)
     & $cli @CliArgs
   }
 }
@@ -24,54 +43,34 @@ function _agent_os_python {
   return 'python'
 }
 
-function _agent_os_apply_setting($data, $name, [hashtable]$result, $key) {
-  $property = $data.PSObject.Properties[$name]
-  if ($property -and $property.Value) {
-    if ($property.Value -eq 'inherit') { $result[$key] = $null }
-    else { $result[$key] = [string]$property.Value }
-  }
-}
-
 function _agent_os_read_role {
-  param(
-    [string]$Role = 'deep-builder',
-    [string]$FallbackModel = 'gpt-6.2-astra',
-    [string]$FallbackEffort = 'xhigh',
-    [string]$FallbackContext = 'long_context'
-  )
-  $copilotHome = if ($env:COPILOT_HOME) { $env:COPILOT_HOME } else { Join-Path $env:USERPROFILE '.copilot' }
-  $settingsPath = Join-Path $copilotHome 'settings.json'
-  $res = @{ model = $FallbackModel; effort = $FallbackEffort; context = $FallbackContext }
-  if (-not (Test-Path $settingsPath)) { return $res }
-  try {
-    $data = Get-Content -Path $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    $context = $data.PSObject.Properties['contextTier']
-    if ($context -and $context.Value -and $context.Value -ne 'inherit') { $res.context = [string]$context.Value }
-    $subagents = $data.PSObject.Properties['subagents']
-    $agents = if ($subagents -and $subagents.Value -and $subagents.Value.PSObject.Properties['agents']) {
-      $subagents.Value.agents
-    }
-    if ($agents -and $agents.PSObject.Properties[$Role]) {
-      $rcfg = $agents.PSObject.Properties[$Role].Value
-      _agent_os_apply_setting $rcfg 'model' $res 'model'
-      _agent_os_apply_setting $rcfg 'effortLevel' $res 'effort'
-      _agent_os_apply_setting $rcfg 'contextTier' $res 'context'
-    }
-  } catch { }
-  return $res
-}
-
-function _agent_os_chief_args {
-  param([object[]]$UserArgs)
+  param([ValidateSet('chief', 'eng', 'deep-builder')][string]$Role = 'deep-builder')
+  $launcher = if ($Role -eq 'deep-builder') { 'eng' } else { $Role }
   $py = _agent_os_python
   $script = Join-Path $PSScriptRoot '..\bin\set_models.py'
-  $routing = & $py -B $script chief
-  if ($LASTEXITCODE -ne 0 -or -not $routing) { throw 'Cannot resolve chief routing.' }
+  $routing = & $py -B $script $launcher
+  if ($LASTEXITCODE -ne 0 -or -not $routing) { throw "Cannot resolve $launcher routing." }
   $values = $routing -split "`t"
+  $cfg = @{model = $values[0]; effort = $values[1]; context = $values[2]}
+  foreach ($key in 'model', 'effort', 'context') {
+    if ($cfg[$key] -eq 'inherit') { $cfg[$key] = $null }
+  }
+  return $cfg
+}
+
+function _agent_os_launch_args {
+  param([string]$Launcher, [object[]]$UserArgs)
+  $cfg = _agent_os_read_role $Launcher
+  $values = @($cfg.model, $cfg.effort, $cfg.context)
   $flags = @('--model', '--reasoning-effort', '--context')
+  $overrides = @{}
+  foreach ($arg in $UserArgs) {
+    if ($arg -eq '--') { break }
+    $overrides[([string]$arg -split '=', 2)[0]] = $true
+  }
   for ($i = 0; $i -lt $flags.Count; $i++) {
     $flag = $flags[$i]
-    if ($values[$i] -ne 'inherit' -and $UserArgs -notcontains $flag -and -not ($UserArgs -like "$flag=*")) {
+    if ($values[$i] -and -not $overrides.ContainsKey($flag)) {
       $flag
       $values[$i]
     }
@@ -80,20 +79,20 @@ function _agent_os_chief_args {
   $UserArgs
 }
 
+# A separately installed host wrapper can outlive an upgrade of the portable core.
+function _agent_os_chief_args {
+  param([object[]]$UserArgs)
+  _agent_os_launch_args chief -UserArgs $UserArgs
+}
+
 function chief {
-  $cliArgs = @(_agent_os_chief_args -UserArgs $args)
+  $cliArgs = @(_agent_os_launch_args chief -UserArgs $args)
   _agent_os_run_cli -CliArgs $cliArgs
 }
 
 # Plane 2 Deep Builder (#2): follows deep-builder routing in ~/.copilot/settings.json
 function eng {
-  $cfg = _agent_os_read_role -Role 'deep-builder'
-  $m = if ($env:AGENT_OS_BUILDER_MODEL) { $env:AGENT_OS_BUILDER_MODEL } else { $cfg.model }
-  $cliArgs = @()
-  if ($m) { $cliArgs += @('--model', $m) }
-  if ($cfg.effort) { $cliArgs += @('--reasoning-effort', $cfg.effort) }
-  if ($cfg.context) { $cliArgs += @('--context', $cfg.context) }
-  $cliArgs += @('--yolo') + $args
+  $cliArgs = @(_agent_os_launch_args eng -UserArgs $args)
   $previousRole = $env:AGENT_OS_ROLE
   try {
     $env:AGENT_OS_ROLE = 'builder'
