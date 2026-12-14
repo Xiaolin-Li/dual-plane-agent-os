@@ -40,7 +40,10 @@ jobs:
           bash -n packs/vm-ops/run_background.sh
 
   release:
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && !github.event.forced
+    if: >-
+      github.event_name == 'push' && !github.event.forced && !github.event.deleted &&
+      ((github.ref_type == 'tag' && github.event.created) ||
+       (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, 'Retry-Release: ')))
     needs: verify
     runs-on: ubuntu-latest
     permissions:
@@ -50,23 +53,45 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Require an annotated stable tag on the verified main history
+      - name: Verify the original annotated tag against the tested sources
+        shell: bash
         run: |
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          test "$(git cat-file -t "$GITHUB_REF")" = tag
-          test "$(git rev-parse "${GITHUB_REF}^{commit}")" = "$(git rev-parse HEAD)"
-          git merge-base --is-ancestor HEAD origin/main
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag=$GITHUB_REF_NAME
+          else
+            # A CI-only repair may retry an existing release without moving its tag.
+            retry=$(git log -1 --format='%(trailers:key=Retry-Release,valueonly)')
+            tag=${retry%@*}
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          # checkout can point the runner's local tag ref at the peeled commit.
+          git fetch --no-tags origin "refs/tags/$tag:refs/release/verified"
+          object=$(git rev-parse --verify 'refs/release/verified^{tag}')
+          commit=$(git rev-parse --verify 'refs/release/verified^{commit}')
+          git merge-base --is-ancestor "$commit" origin/main
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$commit" = "$(git rev-parse HEAD)"
+          else
+            test "$retry" = "$tag@$object"
+            git merge-base --is-ancestor "$commit" HEAD
+            git diff --exit-code "$commit" HEAD -- . ':(exclude).github/workflows/ci.yml'
+          fi
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
       - name: Publish the tag notes and source archives
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
+          ref="refs/tags/$RELEASE_TAG"
+          object=$(git rev-parse refs/release/verified)
+          commit=$(git rev-parse 'refs/release/verified^{commit}')
           check_tag() {
             local refs
-            refs=$(git ls-remote --exit-code origin "$GITHUB_REF" "${GITHUB_REF}^{}")
-            grep -Fqx "$(git rev-parse "$GITHUB_REF")"$'\t'"$GITHUB_REF" <<< "$refs"
-            grep -Fqx "$(git rev-parse HEAD)"$'\t'"${GITHUB_REF}^{}" <<< "$refs"
+            refs=$(git ls-remote --exit-code origin "$ref" "${ref}^{}")
+            grep -Fqx "$object"$'\t'"$ref" <<< "$refs"
+            grep -Fqx "$commit"$'\t'"${ref}^{}" <<< "$refs"
           }
           check_tag
-          gh release create "$GITHUB_REF_NAME" --verify-tag --notes-from-tag --title "Dual-Plane Agent OS $GITHUB_REF_NAME"
+          git for-each-ref --format='%(contents)' refs/release/verified |
+            gh release create "$RELEASE_TAG" --verify-tag --notes-file - --title "Dual-Plane Agent OS $RELEASE_TAG"
           check_tag
