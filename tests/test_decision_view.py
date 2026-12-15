@@ -32,6 +32,74 @@ class TestDecisionView(unittest.TestCase):
         self.assertEqual(states, dict(write="met", read="open", restore="open", retire="waiting"))
         self.assertCountEqual(actions, [self.checks[1]["next"], self.checks[2]["next"]])
 
+    def test_ask_only_when_ready_and_keep_independent_actions_with_the_agent(self):
+        writer, reader, restore, retire = self.checks
+        reader["owner_question"] = "Which reader, <A> or B?"
+        retire["on_choice"] = {"read": "A"}
+        question = [{"id": "read", "question": reader["owner_question"]}]
+        view = decision_view.project(self.doc, self.now)
+        self.assertEqual((view["questions"], view["next"]), (question, [restore["next"]]))
+        page = decision_view.render(self.doc, view)
+        self.assertIn("&lt;A&gt; or B?", page)
+        self.assertNotIn(reader["next"], page)
+        proof = dict(writer["evidence"], revision="A")
+        reader["evidence"] = [proof, dict(proof, result="failed")]
+        view = decision_view.project(self.doc, self.now)
+        self.assertEqual(view["questions"], [])
+        self.assertIn(reader["next"], view["next"])
+        reader["evidence"] = dict(proof, target="old")
+        self.assertEqual(decision_view.project(self.doc, self.now)["questions"], [])
+        reader.pop("evidence")
+        writer["evidence"]["result"] = "failed"
+        self.assertEqual(decision_view.project(self.doc, self.now)["questions"], [])
+        reader["owner_question"] = " "
+        with self.assertRaisesRegex(ValueError, "owner_question"):
+            decision_view.project(self.doc, self.now)
+
+    def test_only_an_owner_decision_remains_until_recorded(self):
+        self.checks[3]["owner_question"] = "End support or extend?"
+        for item in self.checks[1:3]:
+            item["evidence"] = dict(self.checks[0]["evidence"])
+        self.doc["recommend_when"] = {"read": "met", "restore": "met"}
+        self.doc.update(recommendation="Decide when to retire.", why="The technical checks passed.")
+        view = decision_view.project(self.doc, self.now)
+        self.assertEqual(view["next"], [])
+        self.assertEqual([q["id"] for q in view["questions"]], ["retire"])
+        self.assertNotIn("All listed conditions are met", decision_view.render(self.doc, view))
+        self.checks[3]["evidence"] = dict(self.checks[0]["evidence"], revision="extend")
+        self.assertEqual(decision_view.project(self.doc, self.now)["questions"], [])
+
+    def test_only_the_selected_action_can_proceed_and_old_advice_is_withdrawn(self):
+        choice = {"id": "term", "label": "Support", "owner_question": "End or extend?",
+                  "next": "Reconcile the owner's instructions"}
+        end = {"id": "end", "label": "Sunset", "needs": ["term"], "next": "Disable the writer"}
+        extend = {"id": "extend", "label": "Overlap", "needs": ["term"], "next": "Renew support",
+                  "on_choice": {"term": "keep"}}
+        self.doc.update(checks=[choice, end, extend, self.checks[2]], recommend_when={"term": "met"},
+                        recommend_for={"term": "end"}, recommendation="End support.")
+        with self.assertRaisesRegex(ValueError, "on_choice"):
+            decision_view.project(self.doc, self.now)
+        end["on_choice"] = {"term": "end"}
+        proof = self.checks[0]["evidence"]
+        choice["evidence"] = dict(proof)
+        with self.assertRaisesRegex(ValueError, "actual choice"):
+            decision_view.project(self.doc, self.now)
+        for answer, selected, other in (("end", end, extend), ("keep", extend, end)):
+            choice["evidence"] = dict(proof, revision=answer)
+            view = decision_view.project(self.doc, self.now)
+            self.assertCountEqual(view["next"], [selected["next"], self.checks[2]["next"]])
+            self.assertEqual(bool(view["recommendation"]), answer == "end")
+            self.assertNotIn(other["next"], decision_view.render(self.doc, view))
+        for ambiguous in ([dict(proof, revision=k) for k in ("keep", "end")], dict(proof, revision="unknown")):
+            choice["evidence"] = ambiguous
+            self.doc["recommend_for"] = {"term": "unknown"}
+            view = decision_view.project(self.doc, self.now)
+            self.assertCountEqual(view["next"], [choice["next"], self.checks[2]["next"]])
+            self.assertIsNone(view["recommendation"])
+            page = decision_view.render(self.doc, view)
+            for branch in (end, extend):
+                self.assertNotIn(branch["next"], page)
+
     def test_refresh_invalidates_dependents_without_blocking_a_parallel_branch(self):
         for item in self.checks[1:]:
             item["evidence"] = self.checks[0]["evidence"].copy()

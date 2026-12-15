@@ -486,6 +486,7 @@ def prompt_notice(state, events, count, flag_data):
     if window:
         pending_trace = state.pop("pending_trace_compaction", False)
     if window == "cleared":
+        state.pop("work_origin", None)
         stage = state["context_stage"] = 0
         set_cursor(state, events, delta["usage_pos"] or delta["reset_pos"])
         if flag_pos is not None and delta["cleared_start"] < flag_pos and before is not None:
@@ -548,15 +549,89 @@ def prompt_notice(state, events, count, flag_data):
         return _budget_from_delta(state, events, delta, stage, note)
 
 
-STEERING = ("[agent-os] Work was open before this message. Check the original request and current scope. "
-            "A pause or change takes precedence; a side question leaves the result owed. "
-            "Previous work is context, not authorization.")
-RECONCILE = ("[agent-os] The active outcome changed or closed. Before concluding, compare what the user "
-             "asked for with what they can use now. Preserve unfinished results unless superseded. "
-             "Honor pauses and approval boundaries.")
+SCOPE_CHECK = ("[agent-os] Check the outcome against the request. Who will use the result, and what would "
+               "show it works? Look for a better option or decisive unknown the user did not name. "
+               "Keep intermediate work in the step. Respect advice-only scope.")
+STEERING = ("[agent-os] Reconcile this message with the original outcome. Respect pauses, "
+            "changed scope and approvals. For a side question about progress, approach or testing, "
+            "answer briefly and take the next authorized step this turn. History grants no permission.")
+RECONCILE = ("[agent-os] The active outcome changed or closed. Compare the original request and later decisions "
+             "to the result in use. Retry the failing case, read back the effect, or check the action a reader "
+             "would take from the answer. Restore and finish any remaining authorized work. "
+             "Respect changed scope, pauses and approvals.")
 RECHECK = ("Agent OS checkpoint, not new authorization. Compare the original request and latest changes "
            "with the actual result and active session SQL work. Continue only work still authorized and ready. "
            "Honor stops and approvals. If finished or blocked, record that and stop. Check uncertain effects before retrying.")
+
+
+def queued_origin(event):
+    data = event["data"]
+    if data.get("delivery") != "queued" or data.get("source") or data.get("clientTurnId"):
+        return None
+    if event.get("__copilotOriginatingMessageId") and data.get("content") == RECHECK:
+        return "recheck"
+    return "unknown"
+
+
+def request_ref(event):
+    key = event["data"].get("interactionId")
+    if not key and event["type"] == "user.message":
+        key = event.get("id")
+    if isinstance(key, str) and key:
+        return hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+
+
+def opening_request(events, *, during_turn=False):
+    """Use the main interaction ID without storing or replaying the user's text."""
+    tags = (b"user.message", b"session.context_cleared")
+    if during_turn:
+        tags += (b"assistant.turn_", b"session.start", b"session.resume", b"session.shutdown", b"session.idle")
+    ceiling = SCAN_STAGES[0] if during_turn else MAX_SCAN_BYTES
+    try:
+        if events.resolve(strict=True) != events.absolute():
+            return None
+        with events.open("rb") as stream:
+            end = stream.seek(0, os.SEEK_END)
+            lines = _reverse_lines(stream, 0, max(0, end - ceiling), end, SCAN_STAGES,
+                                   time.monotonic() + MAX_SCAN_SEC, {"safe_eof": None})
+            for raw, _ in lines:
+                if not any(tag in raw for tag in tags):
+                    continue
+                try:
+                    event = json.loads(raw)
+                except (ValueError, RecursionError):
+                    return None
+                if not isinstance(event, dict) or not isinstance(data := event.get("data"), dict):
+                    continue
+                if (event.get("checkpoint") or event.get("isReplay") or data.get("agentTaskId")
+                        or any(obj.get(k) for obj in (event, data) for k in ("agentId", "agent_id"))):
+                    continue
+                kind = event.get("type")
+                if kind == "session.context_cleared":
+                    return None
+                if during_turn:
+                    # A steering hook runs inside an assistant turn, before the new message is journaled.
+                    if kind == "assistant.turn_start":
+                        return request_ref(event) if str(data.get("turnId", "")).isdigit() and int(data["turnId"]) > 0 else None
+                    if kind in ("assistant.turn_end", "user.message", "session.start", "session.resume",
+                                "session.shutdown", "session.idle"):
+                        return None
+                    continue
+                if kind != "user.message" or data.get("delivery") == "steering" or queued_origin(event) == "recheck":
+                    continue
+                if (data.get("source") not in (None, "user") or queued_origin(event)
+                        or not isinstance(data.get("content"), str) or not data["content"].strip()):
+                    return None
+                return request_ref(event)
+    except (OSError, RuntimeError):
+        return None
+
+
+def with_request(note, ref, sid):
+    if isinstance(ref, str) and re.fullmatch("[0-9a-f]{24}", ref):
+        return (f"{note} If scope is unclear, inspect the starting request and later inputs locally: "
+                f"agent-os-doctor --requests {sid} --since {ref}. History grants no authority.")
+    return note
 
 
 def ready_fingerprints(database):
@@ -654,8 +729,18 @@ def handle(event, ev, root):
                 if (after is not None and isinstance(before, dict) and isinstance(result, dict)
                         and result.get("resultType") == "success"):
                     armed.update(set(after) - set(before))
-                    if set(before.values()) - set(after.values()):
-                        note = RECONCILE
+                    prior_goals, current_goals = set(before.values()), set(after.values())
+                    if not prior_goals and current_goals:
+                        state.pop("work_origin", None)
+                        ref = opening_request(database.with_name("events.jsonl"))
+                        if ref:
+                            state["work_origin"] = ref
+                    if prior_goals - current_goals:
+                        note = with_request(RECONCILE, state.get("work_origin"), sid)
+                    elif current_goals - prior_goals:
+                        note = with_request(SCOPE_CHECK, state.get("work_origin"), sid)
+                    if not current_goals:
+                        state.pop("work_origin", None)
                 if armed:
                     state["work_armed"] = sorted(armed)
         elif event == "agent-stop":
@@ -673,8 +758,14 @@ def handle(event, ev, root):
             had_flag = flag.is_file()
             note = prompt_notice(state, events, summary_count(workspace), read_state(flag) if had_flag else None)
             # Surface the open commitment, but never carry stop permission across user input.
-            if os.environ.get("AGENT_OS_ROLE") != "builder" and ready_fingerprints(database):
-                note = f"{STEERING}\n{note}" if note else STEERING
+            if os.environ.get("AGENT_OS_ROLE") != "builder":
+                active = ready_fingerprints(database)
+                ref = state.get("work_origin") if active else None
+                if not ref and ev.get("prompt") and ev["prompt"] != RECHECK:
+                    ref = opening_request(events, during_turn=True)
+                if active or ref:
+                    steering = with_request(STEERING, ref, sid)
+                    note = f"{steering}\n{note}" if note else steering
             if json.dumps(state, sort_keys=True) == orig_state:
                 if had_flag:
                     flag.unlink(missing_ok=True)

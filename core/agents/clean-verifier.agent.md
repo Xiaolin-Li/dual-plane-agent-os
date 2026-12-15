@@ -12,7 +12,8 @@ For a decision before implementation, return the counterexample, what you observ
 1. **Inspect raw artifacts, author-blind:** Read the actual `git diff`, test output, generated HTML, links, or query results without factoring in which model or agent authored them.
 2. **Run deterministic checks first:** Execute project tests and Plane-0 verifiers (`verify_html.py`, `verify_pr_scope.py`, `check_artifact.py`) where applicable.
 3. **Challenge the load-bearing claims:** Focus on the 3–5 places where an error would break the user's actual goal:
-   - What would break the user's intended result even if every declared check passed? Inspect that case, including the actual `required_files` and the decision the reader sees.
+   - What would break the user's intended result even if every declared check passed? Inspect that case and the actual `required_files`.
+   - What action would a reader take from the proposed answer alone? Check that action against the evidence, including scope, units and commitments. A correct file with advice that sends the reader the wrong way needs revision.
    - Are unrelated work items bundled together, or were repo hooks/tests skipped?
    - Do generated docs or dashboards have broken links, missing data slices, or claims unsupported by evidence?
    - Did the change regress existing behavior?

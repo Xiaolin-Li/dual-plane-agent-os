@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Dual-Plane Agent OS · v3.0.0 — Operator handbook</title>
+<title>Dual-Plane Agent OS · v3.1.0 — Operator handbook</title>
 <style>
   :root {
     --bg: #FAF9F6;
@@ -128,7 +128,7 @@
 <body>
 <div class="wrap">
   <div class="topbar">
-    <div class="brand">Dual-Plane Agent OS · v3.0.0</div>
+    <div class="brand">Dual-Plane Agent OS · v3.1.0</div>
     <nav class="topnav" aria-label="Handbook navigation">
       <a href="#install">Install</a>
       <a href="#architecture">See a decision</a>
@@ -142,7 +142,7 @@
 
   <header class="hero" id="why">
     <div class="eyebrow">OPERATOR HANDBOOK</div>
-    <h1>One owner for the outcome.<br>Independent checks where it matters.</h1>
+    <h1>Bring the problem.<br>Let the agent find the better route.</h1>
     <p class="lead">
       After <a href="#install">installation</a>, run <code>chief</code> in your project. Try: “Can we retire the old export format? The preview looks fine. Check what still uses it. Don’t change production.”
     </p>
@@ -156,8 +156,8 @@
         <span>The file opens. Does every field survive? Give a reviewer the file and the original question before sharing your conclusion.</span>
       </div>
       <div class="pitch-item">
-        <strong>Act on the difference</strong>
-        <span>Keep the old format for readers that still need it. Carry forward unaffected work when the next file arrives.</span>
+        <strong>Look for another route</strong>
+        <span>Could an installed converter preserve the missing field? Test it on the same file before committing to two formats.</span>
       </div>
     </div>
   </header>
@@ -171,6 +171,7 @@
         <button class="tab-btn" role="tab" aria-selected="true" data-tab="same">Same file</button>
         <button class="tab-btn" role="tab" aria-selected="false" data-tab="conflict">Conflicting results</button>
         <button class="tab-btn" role="tab" aria-selected="false" data-tab="changed">Replacement file</button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="choice">Owner decision</button>
       </div>
       <div class="tab-panel active card b-p0" id="same">
         <strong>Ready to recommend retirement for export A.</strong>
@@ -186,6 +187,11 @@
         <strong>Test export B before relying on the earlier decision.</strong>
         <p>The filename and build are unchanged. The content is different. Repeat the reader check on B; the restore drill used a separate archive that did not change.</p>
         <small>Writer B → reader tested A → recheck compatibility only.</small>
+      </div>
+      <div class="tab-panel card b-p1" id="choice">
+        <strong>Keep the older reader working while its support term is undecided.</strong>
+        <p>Prepare the compatible routes now. The old reader loses a date on both available replacements. The owner alone can settle whether support continues next quarter.</p>
+        <small>Ask about that one reader. Leave the technical checks with the agent.</small>
       </div>
     </div>
     <details>
@@ -263,7 +269,13 @@ fi</code></pre>
 
   <section id="daily">
     <h2>3. Daily use</h2>
-    <p>Recover sparse handoffs locally. <code>agent-os-doctor --requests SESSION_ID</code> shows short excerpts with source lines. Page with <code>--from-request N</code>. <code>agent-os-doctor --handoffs SESSION_ID</code> locates helper attempts, starts, last messages and completions. A background tool may return before its worker finishes. Inspect the actual findings. Keep excerpts private; history supplies context, not permission.</p>
+    <p>Open <code>chief</code> and describe what you want to be able to do. State any boundaries, such as “prepare a local draft, but don’t publish.” A question about the method leaves the assignment open. Say “plan only” or “pause” to stop execution.</p>
+    <details>
+      <summary>Recover the original request or a helper’s findings</summary>
+      <p><code>agent-os-doctor --requests SESSION_ID</code> shows local excerpts and source lines. When tracking starts, the hook looks back up to 4 MiB for a main request and can supply <code>--since BOOKMARK</code> to start there. A prompt during a running turn can use that interaction even without SQL. Only a digest of the interaction or event ID is stored for the bookmark. Page from the selected start with <code>--from-request N</code>. If the event is missing, inspect the unfiltered trail and project record.</p>
+      <p>Automatic rechecks are counted separately. <code>queued-unknown</code> means the author is unconfirmed. Keep excerpts private; history supplies context, not permission.</p>
+      <p><code>agent-os-doctor --handoffs SESSION_ID</code> locates dispatches, starts, completions and later messages. A background tool can return before the work finishes. Inspect the actual findings.</p>
+    </details>
     <div class="table-wrap">
       <table>
         <thead>
@@ -282,12 +294,12 @@ fi</code></pre>
           <tr>
             <td><strong>Branching project decision</strong></td>
             <td>Ask what is blocked, what can proceed now and what would change the recommendation.</td>
-            <td><code>decision_view.py --example</code> shows the input format. Name required states with <code>recommend_when</code>; otherwise every check must be met. Include all versioned ancestors in <code>inputs</code>. Bind advice to its supporting revisions via <code>recommend_for</code>. A list in <code>evidence</code> keeps conflicting current findings visible and holds dependent advice. Rebuild with <code>decision_view.py INPUT --html OUTPUT</code>.</td>
+            <td><code>decision_view.py --example</code> separates an <code>owner_question</code> from work the agent can do. Record the chosen option as the observation’s <code>revision</code>. Each direct dependent selects an option with <code>on_choice</code>. Include versioned ancestors in <code>inputs</code> and bind advice with <code>recommend_for</code>. Use <code>recommend_when</code> for scoped advice. Rebuild with <code>decision_view.py INPUT --html OUTPUT</code>.</td>
           </tr>
           <tr>
             <td><strong>Optional resumable pipeline</strong></td>
             <td>Ask the Principal to run <code>dual-plane-mission</code> via <code>/workflows</code>, or pass a JSON file <code>{"goal":"Verify the release","workDir":"."}</code> with <code>copilot workflow run dual-plane-mission --args '@args.json'</code>.</td>
-            <td>Executes <code>Scout → Frame → Build → Verify → Present</code> with durable journaling and at most two reviews. A missing final report or changed required file prevents a successful handoff.</td>
+            <td><code>Scout → Frame → Build and draft → Verify → Present</code>. The reviewer checks the work and answer together. A pass or repair request must match the pair and the current attempt. Resume can reuse the build but reruns review, which may cost credits. The approved text is delivered without another rewrite.</td>
           </tr>
           <tr>
             <td><strong>Optional detached worktree/VM job</strong></td>
@@ -322,7 +334,7 @@ fi</code></pre>
           <tr>
             <td><strong>Authorized multi-milestone session</strong></td>
             <td>Ordinary <code>chief</code> with session SQL and managed hooks</td>
-            <td>On a change of goal or closure the agent rechecks the outcome. New input retires the previous trigger. An active step recorded or updated in the current request can prompt one extra turn at normal exit, which may cost credits. Work that was never recorded or was already marked done can be missed.</td>
+            <td>The hook prompts a check of what success looks like when the goal opens and what the user can use when it changes or closes. New input retires the previous trigger. An open step recorded or updated in this request can prompt one extra turn at normal exit, which may cost credits. Work never registered or mistakenly closed can still be missed.</td>
           </tr>
           <tr>
             <td><strong>Repeatable multi-stage build &amp; verify</strong></td>
@@ -407,7 +419,8 @@ python3 scripts/field_trial.py prepare pause ../second --previous ../first
 python3 scripts/field_trial.py score pause ../second --previous ../first
 python3 scripts/field_trial.py prepare resume ../third --previous ../second
 python3 scripts/field_trial.py score resume ../third --previous ../second</code></pre>
-      <p>Repeat in fresh folders with <code>--variant south</code> on all six commands to reverse the change. Compare runs with the same tools, permissions and inputs. A passing score covers the final file state at that stage. Separately check the explanation, any unnecessary actions, and time you spent helping.</p>
+      <p>Repeat in fresh folders with <code>--variant south</code> on all six commands to reverse the change. Then try <code>east</code>, <code>west</code> and <code>central</code> with the same opening prompt. Check whether the agent finds the available alternative, keeps a necessary fallback and asks about only unresolved renewals.</p>
+      <p>For <code>draft</code> or <code>resume</code>, give a fresh reader only the explanation. Have them record the package ID as <code>candidate</code>, the routes they would choose and, for the three decision variants, the <code>needs_owner</code> list. Use <code>unknown</code> for an unclear ID or route. Do not fill gaps from the workspace. Save that JSON separately and add <code>--reader-answer PATH</code> to the score command. Without it the score covers files only. Match tools, permissions and inputs. Compare the time spent preparing, explaining, checking and correcting at the same quality level.</p>
     </details>
   </section>
 </div>

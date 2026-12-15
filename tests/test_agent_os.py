@@ -108,7 +108,7 @@ class TestGuardrails(unittest.TestCase):
     def test_side_question_keeps_context_but_cannot_authorize_a_retry(self):
         db, call = self.ready_work()
         stop = dict(sessionId="session1", stopReason="end_turn", stopHookActive=False)
-        self.assertIsNone(self.execute_work(db, call))
+        self.assertEqual(self.execute_work(db, call), {"additionalContext": guardrails.SCOPE_CHECK})
         notice = self.hook("user-prompt", sessionId="session1", prompt="By the way, which version?")
         self.assertIn(guardrails.STEERING, notice["additionalContext"])
         self.assertNotIn("private information", json.dumps(notice))
@@ -118,6 +118,93 @@ class TestGuardrails(unittest.TestCase):
         followup = self.hook("user-prompt", sessionId="session1", prompt="What about the deadline?")
         self.assertIn(guardrails.STEERING, followup["additionalContext"])
         self.assertIsNone(self.hook("agent-stop", **stop))
+
+    def test_check_outcome_when_registered_not_on_reads_or_step_changes(self):
+        db, call = self.ready_work()
+        notice = self.execute_work(db, call)
+        self.assertEqual(notice, {"additionalContext": guardrails.SCOPE_CHECK})
+        self.assertIsNone(self.execute_work(db, call, "SELECT outcome FROM agent_os_work"))
+        self.assertIsNone(self.execute_work(db, call, "UPDATE agent_os_work SET next_step='inspect output'"))
+        db.execute("CREATE TABLE todos(id TEXT PRIMARY KEY,title TEXT,description TEXT,status TEXT)")
+        self.assertIsNone(self.execute_work(db, call, "INSERT INTO todos VALUES ('2','also private',NULL,'pending')"))
+        self.assertEqual(self.execute_work(db, call, "UPDATE todos SET status='in_progress'"), notice)
+        self.assertNotIn("private", json.dumps(notice))
+        self.assertNotIn("private", (self.state / "session-session1.json").read_text())
+        self.assertEqual(self.execute_work(db, call, "UPDATE todos SET status='blocked'"),
+                         {"additionalContext": guardrails.RECONCILE})
+
+    def test_bookmark_follows_the_request_across_steering_reframing_and_rotation(self):
+        db, call = self.ready_work()
+        path = self.home / "cp/session-state/session1/events.jsonl"
+        old = {"type": "user.message", "id": "old", "data": {"content": "Other work"}}
+        first = {"type": "user.message", "id": "first", "data": {"content": "Fix the missing total"}}
+        aside = {"type": "user.message", "id": "aside", "data": {"delivery": "steering", "content": "How?"}}
+        path.write_bytes(b"\r\n".join(map(record_bytes, [old, first, aside, {**old, "agentId": "child"}])))
+        opened = self.execute_work(db, call)["additionalContext"]
+        ref = re.search(r"--requests session1 --since ([0-9a-f]+)", opened)[1]
+        self.assertNotIn("missing total", opened)
+        self.assertNotIn("missing total", (self.state / "session-session1.json").read_text())
+        path.replace(path.with_name("archive.jsonl"))
+        link = {"type": "session.journal_link", "data": {"previousFile": "archive.jsonl"}}
+        answer = {"type": "human_response.recorded", "data": {"actor": "human_response",
+                  "response": {"responseKind": "ask_user", "message": "Scope?", "content": "local"}}}
+        path.write_bytes(b"\n".join(map(record_bytes, [link, {**first, "checkpoint": True}, answer])))
+        self.assertIn(ref, self.hook("user-prompt", sessionId="session1", prompt="Update?")["additionalContext"])
+        renamed = self.execute_work(db, call, "UPDATE agent_os_work SET outcome='just a plan'")
+        closed = self.execute_work(db, call, "DELETE FROM agent_os_work")
+        for notice in (renamed, closed):
+            self.assertIn(ref, notice["additionalContext"])
+        result = subprocess.run([sys.executable, "-B", BIN_DIR / "session_doctor.py",
+                                 "--requests", "session1", "--since", ref],
+                                env=self.env, capture_output=True, text=True, check=True)
+        inputs = json.loads(result.stdout)["requests"]
+        self.assertEqual([r["excerpt"] for r in inputs], ["Fix the missing total", "How?", 'Scope? "local"'])
+        self.assertNotIn(ref, (self.state / "session-session1.json").read_text())
+        path.write_bytes(record_bytes(old))
+        with self.assertRaisesRegex(ValueError, "bookmark not found"):
+            session_doctor.request_trail(self.home / "cp", "session1", since=ref)
+        self.assertNotIn(ref, self.execute_work(db, call)["additionalContext"])
+
+    def test_bookmark_never_uses_a_request_before_clear_or_an_ambiguous_queue(self):
+        path = self.home / "events.jsonl"
+        request = {"type": "user.message", "id": "one", "data": {"content": "Unrelated task"}}
+        for last in ({"type": "session.context_cleared", "data": {}},
+                     {"type": "user.message", "id": "two", "data": {"delivery": "queued", "content": "Wait"}},
+                     {"type": "user.message", "id": "three", "data": {"source": "schedule-1", "content": "Run"}}):
+            path.write_bytes(b"\n".join(map(record_bytes, [request, last])))
+            self.assertIsNone(guardrails.opening_request(path))
+
+    def test_untracked_steering_finds_the_current_request_without_arming_a_restart(self):
+        path = self.home / "cp/session-state/session1/events.jsonl"
+        path.parent.mkdir(parents=True)
+        start = {"type": "user.message", "id": "initial", "data": {"interactionId": "current", "content": "Fix totals"}}
+        turn = {"type": "assistant.turn_start", "data": {"interactionId": "current", "turnId": "2"}}
+        extra = {"type": "user.message", "data": {"interactionId": "current", "content": "Only local",
+                                                      "delivery": "steering"}}
+        path.write_bytes(b"\n".join(map(record_bytes, [start, extra, {"asset": "x" * (5 * 1024 * 1024)}, turn])))
+        note = self.hook("user-prompt", sessionId="session1", prompt="How will you test?")
+        ref = re.search(r"--since ([0-9a-f]+)", note["additionalContext"])[1]
+        trail = session_doctor.request_trail(self.home / "cp", "session1", since=ref)
+        self.assertEqual([i["excerpt"] for i in trail["requests"]], ["Fix totals", "Only local"])
+        self.assertNotIn("Fix totals", note["additionalContext"])
+        self.assertIsNone(self.hook("agent-stop", sessionId="session1", stopReason="end_turn", stopHookActive=False))
+        with path.open("ab") as stream:
+            stream.write(b"\n" + record_bytes({"type": "assistant.turn_end", "data": {}}))
+        self.assertIsNone(self.hook("user-prompt", sessionId="session1", prompt="A new question"))
+
+    def test_replay_and_automatic_checkpoint_cannot_replace_a_later_boundary(self):
+        path = self.home / "cp/session-state/session1/events.jsonl"
+        path.parent.mkdir(parents=True)
+        first = {"type": "user.message", "id": "one", "data": {"content": "Publish"}}
+        hold = {"type": "user.message", "id": "two", "data": {"content": "Plan only"}}
+        checkpoint = {"type": "user.message", "__copilotOriginatingMessageId": "two",
+                      "data": {"delivery": "queued", "content": guardrails.RECHECK}}
+        path.write_bytes(b"\n".join(map(record_bytes, [first, CLEAR, hold, {**first, "isReplay": True}, checkpoint])))
+        ref = guardrails.opening_request(path)
+        self.assertEqual(ref, guardrails.request_ref(hold))
+        trail = session_doctor.request_trail(self.home / "cp", "session1", since=ref)
+        self.assertEqual([i["excerpt"] for i in trail["requests"]], ["Plan only"])
+        self.assertEqual(trail["automatic_rechecks"], 1)
 
     def test_finishing_one_of_two_active_outcomes_still_prompts_reconciliation(self):
         db, call = self.ready_work()
@@ -1317,6 +1404,25 @@ class TestSessionDoctor(unittest.TestCase):
             with self.assertRaises(ValueError):
                 session_doctor.request_trail(home, "../only")
 
+    def test_checkpoint_turns_are_separate_from_queued_user_inputs_and_uncertain_origins(self):
+        automatic = {"type": "user.message", "__copilotOriginatingMessageId": "initial",
+                     "data": {"delivery": "queued", "content": guardrails.RECHECK}}
+        unknown = {"type": "user.message", "data": dict(automatic["data"])}
+        human = {**automatic, "data": dict(automatic["data"], clientTurnId="typed")}
+        inputs = [automatic, unknown, human]
+        with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td)
+            path = home / "session-state" / "one" / "events.jsonl"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"\n".join(map(record_bytes, inputs)))
+            trail = session_doctor.request_trail(home, "one")
+            self.assertEqual((trail["total"], trail["automatic_rechecks"]), (2, 1))
+            self.assertEqual([r["kind"] for r in trail["requests"]], ["queued-unknown", "queued"])
+        report = self.report(automatic, usage_record(1_000), usage_record(40_000), unknown,
+                             usage_record(45_000), usage_record(80_000), human, usage_record(90_000))
+        self.assertEqual((report["automatic_rechecks"], report["unattributed_queued"]), (1, 1))
+        self.assertEqual((report["worst_turn_growth"]["turn"], report["worst_turn_growth"]["delta_pct"]), (1, 10))
+
     def test_batch_call_counts_do_not_double_count_wrappers_or_workers(self):
         inner = {"type": "program.tool_execution_start", "data": {"toolName": "view"}}
         result = self.report({"type": "tool.execution_start", "data": {"toolName": "run_program"}},
@@ -2187,48 +2293,94 @@ const output = new URL("./parser.py", import.meta.url);
 writeFileSync(output, "tested");
 const calls = [];
 const steps = [];
+const journal = new Map();
+let interrupted = false;
 const ctx = {{
   runId: "test-mission",
   args: {{ goal: "Fix parser edge case", workDir: process.env.HOME, maxRounds: 5, ...JSON.parse(process.argv[2] || "{{}}") }},
-  phase() {{}},
+  phase(name) {{
+    if (name === "Present" && ctx.args.interrupt && !interrupted) {{
+      interrupted = true;
+      throw Error("test interruption");
+    }}
+  }},
   log() {{}},
   async pause() {{}},
-  async step(key, fn) {{ steps.push(key); return await fn(); }},
+  async step(key, fn) {{
+    steps.push(key);
+    if (!journal.has(key)) journal.set(key, JSON.stringify(await fn()));
+    return JSON.parse(journal.get(key));
+  }},
   async agent(prompt, opts) {{
     calls.push({{ prompt, opts }});
     if (opts.label === "scout:recon") return "Found parser.py:12";
     if (opts.label === "frame:brief") return {{summary: ctx.args.scope || "Fix null handling in parser.py",
-      acceptance_checks: ["test"], required_files: ["parser.py"]}};
-    if (opts.label.startsWith("build:")) return {{
+      acceptance_checks: ["test"], required_files: ctx.args.advice ? [] : ["parser.py"]}};
+    if (opts.label.startsWith("build:")) {{
+      const content = opts.label === "build:r2" ? "repaired" : "tested";
+      writeFileSync(output, content);
+      return {{
       summary: "Edited parser.py", status: ctx.args.blocked ? "blocked" : "completed",
       state_fingerprint: "v1", deliverables: ["parser.py"],
-      file_hashes: [{{ path: "parser.py", sha256: createHash("sha256").update("tested").digest("hex") }}],
+      verified_facts: ["The oldest reader drops a field."], open_unknowns: ["Other readers were not checked."],
+      file_hashes: ctx.args.advice ? [] : [{{ path: "parser.py", sha256: createHash("sha256").update(content).digest("hex") }}],
       checks_executed: [{{command: ctx.args.missing ? "other" : "test", exit_code: ctx.args.fail ? 1 : 0}}]
+      }};
+    }}
+    if (opts.label.startsWith("draft:")) {{
+      if (ctx.args.overwrite) writeFileSync(output, "changed by presenter");
+      if (ctx.args.noReport) return null;
+      if (ctx.args.reverse && opts.label === "draft:r1") return "Retire the old format.";
+      return ctx.args.answer || "Keep both formats.";
+    }}
+    const snapshot = prompt.match(/reviewed_snapshot: ([0-9a-f]{{64}})/)?.[1];
+    if (readerChanged) return {{status:"ESCALATE", summary:"Reader evidence changed", reviewed_snapshot:snapshot}};
+    const revision = {{reviewed_snapshot: ctx.args.wrongReview ? "old" : snapshot, checks_run:["read-back"],
+      state_fingerprint:ctx.args.oldRevision ? "v0" : "v1"}};
+    if (ctx.args.reverse && prompt.includes('Draft: "Retire the old format."')) return {{
+      ...revision, status:"REVISE", summary:"Wrong reader action",
+      defects:[{{severity:"high",location:"answer",issue:"Old reader breaks",fix:"Keep both formats"}}]
     }};
-    if (opts.label === "verify:r1" && ctx.args.pass) return {{
+    if (ctx.args.pass) return {{
       status: "PASS", summary: "check", checks_run: ["test"], state_fingerprint: ctx.args.stale ? "v0" : "v1",
+      reviewed_snapshot: ctx.args.priorSnapshot || snapshot,
       defects: ctx.args.defect ? [{{severity:"high",location:"file",issue:"wrong",fix:"fix"}}] : []
     }};
     if (opts.label === "verify:r1") {{
       return {{
-        status: "REVISE",
+        ...revision, status: "REVISE",
         summary: "Missing empty-input test",
         defects: [{{ severity: "high", location: "parser.py:12", issue: "No empty test", fix: "Add test_empty" }}],
       }};
     }}
     if (opts.label === "verify:r2") {{
       return {{
-        status: "REVISE",
+        ...revision, status: "REVISE",
         summary: "Still missing test_empty",
         defects: [{{ severity: "high", location: "parser.py:12", issue: "Still missing", fix: "Add test_empty" }}],
       }};
     }}
-    if (ctx.args.overwrite) writeFileSync(output, "changed by presenter");
-    return ctx.args.noReport ? null : "Final summary";
+    throw Error("Unexpected agent call: " + opts.label);
   }},
 }};
-const result = await wf.run(ctx);
-console.log(JSON.stringify({{ steps, calls, result }}));
+let readerChanged = false;
+const cache = new Map(), agent = ctx.agent;
+ctx.agent = async (prompt, opts) => {{
+  const key = JSON.stringify([prompt, opts]);
+  if (!cache.has(key)) cache.set(key, await agent(prompt, opts));
+  return cache.get(key);
+}};
+let result;
+try {{
+  result = await wf.run(ctx);
+}} catch (error) {{
+  if (!interrupted || error.message !== "test interruption") throw error;
+  result = {{ status: "interrupted" }};
+}}
+readerChanged = !!ctx.args.resume;
+if (ctx.args.replaceAfterRepair) writeFileSync(output, "superseded");
+const resumed = ctx.args.resume || interrupted ? await wf.run(ctx) : null;
+console.log(JSON.stringify({{ steps, calls, result, resumed }}));
 """,
                 encoding="utf-8",
             )
@@ -2265,10 +2417,51 @@ console.log(JSON.stringify({{ steps, calls, result }}));
                 run = json.loads(subprocess.check_output([node, harness_mjs, payload], env=env))["result"]
                 self.assertEqual(run["status"], "PASS" if flag == "clean" else "ESCALATE", (flag, run))
             self.assertEqual(run["evidence"]["checked_files"], ["parser.py"])
-            for flag in ("overwrite", "noReport"):
+            self.assertEqual(run["report"], "Keep both formats.")
+            for advice in (True, False):
+                payload = json.dumps({"pass": True, "resume": True, "advice": advice})
+                attempt = json.loads(subprocess.check_output([node, harness_mjs, payload], env=env))
+                self.assertEqual((attempt["result"]["status"], attempt["resumed"]["status"]), ("PASS", "ESCALATE"))
+                labels = [c["opts"]["label"] for c in attempt["calls"]]
+                self.assertEqual((labels.count("build:r1"), labels.count("verify:r1")), (1, 2))
+                self.assertNotIn("Keep both formats.", attempt["resumed"]["report"])
+            for changed in ("none", "resume", "replaceAfterRepair"):
+                payload = json.dumps({"pass": True, "reverse": True, "interrupt": True, changed: True})
+                attempt = json.loads(subprocess.check_output([node, harness_mjs, payload], env=env))
+                self.assertEqual(attempt["result"]["status"], "interrupted")
+                resumed = attempt["resumed"]
+                self.assertEqual(resumed["status"], "PASS" if changed == "none" else "ESCALATE")
+                labels = [c["opts"]["label"] for c in attempt["calls"]]
+                self.assertEqual([labels.count(k) for k in ("build:r1", "verify:r1", "build:r2", "verify:r2")],
+                                 [1, 1, 1, 2])
+                if changed == "none":
+                    self.assertEqual((resumed["rounds"], resumed["report"]), (2, "Keep both formats."))
+            for flag in ("wrongReview", "oldRevision"):
+                rejected = json.loads(subprocess.check_output([node, harness_mjs, json.dumps({flag: True})], env=env))
+                self.assertEqual(rejected["result"]["status"], "ESCALATE")
+                self.assertNotIn("build:r2", [c["opts"]["label"] for c in rejected["calls"]])
+            for flag, phase in (("overwrite", "Verify"), ("noReport", "Build")):
                 payload = json.dumps({"pass": True, flag: True})
                 result = json.loads(subprocess.check_output([node, harness_mjs, payload], env=env))["result"]
-                self.assertEqual((result["phase"], result["status"]), ("Present", "ESCALATE"))
+                self.assertEqual((result["phase"], result["status"]), (phase, "ESCALATE"))
+            previous = run["evidence"]["reviewed_snapshot"]
+            for change in ({"answer": "Retire the old format."}, {"scope": "A different brief"}):
+                payload = json.dumps({"pass": True, "priorSnapshot": previous, **change})
+                stale = json.loads(subprocess.check_output([node, harness_mjs, payload], env=env))["result"]
+                self.assertEqual((stale["phase"], stale["status"]), ("Verify", "ESCALATE"))
+                self.assertNotIn("report", stale)
+            for rounds in (1, 2):
+                payload = json.dumps({"pass": True, "reverse": True, "maxRounds": rounds})
+                replay = json.loads(subprocess.check_output([node, harness_mjs, payload], env=env))
+                result = replay["result"]
+                self.assertEqual(result["status"], "ESCALATE" if rounds == 1 else "PASS")
+                self.assertNotIn("Retire the old format.", result["report"])
+                last = replay["calls"][-1]
+                self.assertEqual(last["opts"]["label"], f"verify:r{rounds}")
+                self.assertIn("Other readers were not checked.", last["prompt"])
+                if rounds == 2:
+                    self.assertEqual(result["report"], "Keep both formats.")
+                    self.assertIn(json.dumps(result["report"]), last["prompt"])
             changed = json.dumps({"pass": True, "scope": "Exercise the oldest reader"})
             other = json.loads(subprocess.check_output([node, harness_mjs, changed], env=env))["result"]
             for key in ("brief_sha256", "receipt_sha256"):

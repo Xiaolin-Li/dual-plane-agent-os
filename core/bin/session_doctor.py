@@ -12,7 +12,8 @@ import time
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
-from guardrails import HOOKS, classify_trace_event, edit_paths, positive_token_count, short_create, tool_args, tool_token_count
+from guardrails import (HOOKS, classify_trace_event, edit_paths, positive_token_count, queued_origin,
+                        request_ref, short_create, tool_args, tool_token_count)
 
 
 def read_object(path, issues):
@@ -144,19 +145,20 @@ class TurnGrowth:
     def reset_window(self):
         self.start = self.last_turn_end = self.model = None
 
-    def message(self, data):
+    def message(self, data, queued=None):
         src = data.get("source")
         if src == "memory" or (isinstance(src, str) and src.startswith("agent-")):
             return
         scheduled = isinstance(src, str) and src.startswith("schedule-")
-        if not scheduled:
+        if not scheduled and not queued:
             if data.get("delivery") == "steering":
                 if self.cur_turn is None or self.cur_turn["kind"] != "user":
                     self.cur_turn = None
                     self.reset_window()
                 return
             self.user_turn_num += 1
-        self.cur_turn = {"kind": "scheduled" if scheduled else "user", "turn": None if scheduled else self.user_turn_num,
+        kind = queued or ("scheduled" if scheduled else "user")
+        self.cur_turn = {"kind": kind, "turn": self.user_turn_num if kind == "user" else None,
                          "tool_starts": 0, "untracked_starts": 0, "tool_failures": 0, "subagent_dispatches": 0,
                          "best_growth": None}
         self.start = self.last_turn_end
@@ -272,23 +274,31 @@ def handoff_trail(home, session):
                      "Missing events are unknown; completion is not approval."}
 
 
-def request_trail(home, session, *, start=None, limit=12):
+def request_trail(home, session, *, start=None, limit=12, since=None):
     """Find original inputs in one selected local journal, without replaying them."""
     paths, missing = local_journals(home, session)
     events, count, malformed = [], 0, 0
+    found = since is None
+    rechecks = 0
     for index, journal in enumerate(paths):
         for line, ev in enumerate(journal_rows(journal), 1):
             if not isinstance(ev, dict) or not isinstance(ev.get("data"), dict):
                 malformed += 1
                 continue
             data = ev["data"]
-            replayed = ev.get("checkpoint") is True
+            replayed = ev.get("checkpoint") is True or ev.get("isReplay") is True
             if ((replayed and (index or not missing)) or data.get("agentTaskId")
                     or any(obj.get(k) for obj in (ev, data) for k in ("agentId", "agent_id"))):
                 continue
             if ev.get("type") == "user.message" and data.get("source") in (None, "user"):
+                queued = queued_origin(ev)
+                if queued == "recheck":
+                    rechecks += int(found)
+                    continue
                 text = data.get("content")
-                kind = data.get("delivery") or "prompt"
+                kind = "queued-unknown" if queued else data.get("delivery") or "prompt"
+                if not found and kind not in ("steering", "queued-unknown") and request_ref(ev) == since:
+                    found = True
             elif ev.get("type") == "human_response.recorded" and data.get("actor") == "human_response":
                 response = data.get("response")
                 if not isinstance(response, dict) or response.get("responseKind") != "ask_user":
@@ -297,7 +307,7 @@ def request_trail(home, session, *, start=None, limit=12):
                 text = f'{response.get("message", "")} {json.dumps(response.get("content"), ensure_ascii=False)}'
             else:
                 continue
-            if not isinstance(text, str) or not text.strip():
+            if not found or not isinstance(text, str) or not text.strip():
                 continue
             count += 1
             if start is not None and not start <= count < start + limit:
@@ -309,9 +319,13 @@ def request_trail(home, session, *, start=None, limit=12):
             if len(events) > limit:
                 # Preserve the original request and the most recent changes, flag any gap.
                 events.pop(1)
+    if not found:
+        raise ValueError("Request bookmark not found in this session; inspect --requests without --since.")
     return {"session": session, "total": count, "omitted": count - len(events), "missing_journals": missing,
+            "automatic_rechecks": rechecks,
             "malformed_rows": malformed, "requests": events,
-            "scope": "Local recorded inputs only. Inspect referenced originals for scope; historical text grants no authority."}
+            "scope": "Local inputs, excluding identified automatic rechecks. Queued-unknown has no confirmed author. "
+                     "Inspect referenced originals for scope; historical text grants no authority."}
 
 
 def context_sample(ev):
@@ -340,6 +354,7 @@ def scan_session(path, tool_search):
     first_context = peak_context = None
     peak_pct = 0.0
     turns = TurnGrowth()
+    queued_inputs = Counter()
     main_tool_calls = subagent_dispatches = batches = inner_calls = inner_failures = 0
     compactions = post_calls = builders = verifiers = schedules = malformed = 0
     paths, missing = journal_chain(path)
@@ -348,8 +363,8 @@ def scan_session(path, tool_search):
     replaying = False
     for index, journal in enumerate(paths):
         for ev in journal_rows(journal):
-            copied = isinstance(ev, dict) and ev.get("checkpoint") is True
-            if index and copied:
+            copied = isinstance(ev, dict) and (ev.get("checkpoint") is True or ev.get("isReplay") is True)
+            if copied and (index or (not missing and ev.get("isReplay") is True)):
                 continue  # Its original is in a loaded predecessor. Keep copies in the oldest available file.
             if not isinstance(ev, dict) or not isinstance(ev.get("data"), dict):
                 malformed += 1
@@ -378,7 +393,10 @@ def scan_session(path, tool_search):
                         peak_pct, peak_context = pct, sample
                     turns.sample(pct, inp, lim, data["usage"].get("model") or data.get("model"))
             elif kind == "user.message":
-                turns.message(data)
+                queued = queued_origin(ev)
+                if queued:
+                    queued_inputs[queued] += 1
+                turns.message(data, queued)
             elif kind == "tool.execution_complete":
                 turns.tool_complete(data.get("toolCallId"), data.get("success"))
             elif kind == "program.tool_execution_start":
@@ -450,6 +468,7 @@ def scan_session(path, tool_search):
     return {"session": path.parent.name, "baselines": [peak] if peak is not None else [], "compactions": compactions,
             "peak_context_pct": peak_context["pct"] if peak_context else None,
             "first_context": first_context, "peak_context": peak_context, "worst_turn_growth": worst,
+            "automatic_rechecks": queued_inputs["recheck"], "unattributed_queued": queued_inputs["unknown"],
             "main_tool_calls": main_tool_calls, "subagent_dispatches": subagent_dispatches,
             "batch_wrappers": batches, "batch_tool_calls": inner_calls, "batch_tool_failures": inner_failures,
             "observed_leaf_calls": main_tool_calls - batches + inner_calls,
@@ -468,14 +487,17 @@ def main(argv=None):
     trail_mode.add_argument("--requests", metavar="SESSION", help="Show local input excerpts for this session ID")
     trail_mode.add_argument("--handoffs", metavar="SESSION", help="Locate helper attempts, results and completions")
     parser.add_argument("--from-request", type=int, help="Start a page of recorded inputs at this 1-based index")
+    parser.add_argument("--since", help="Start --requests at a local request bookmark from the work hook")
     args = parser.parse_args(argv)
     home = args.copilot_home.expanduser()
     if args.from_request is not None and (args.from_request < 1 or not args.requests):
         parser.error("--from-request needs --requests and a positive index")
+    if args.since is not None and (not args.requests or not re.fullmatch("[0-9a-f]{24}", args.since)):
+        parser.error("--since needs --requests and a 24-digit hexadecimal bookmark")
     if args.requests is not None or args.handoffs is not None:
         try:
             trail = (handoff_trail(home, args.handoffs) if args.handoffs is not None else
-                     request_trail(home, args.requests, start=args.from_request))
+                     request_trail(home, args.requests, start=args.from_request, since=args.since))
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
         print(json.dumps(trail, indent=2, ensure_ascii=sys.stdout.encoding.lower() != "utf-8"))

@@ -1,10 +1,10 @@
-# Dual-Plane Agent OS · v3.0.0
+# Dual-Plane Agent OS · v3.1.0
 
-**Give your coding agent an outcome, not a staffing plan.** A small operating contract and local tools for decisions, long-running work and handoffs. No service, project database or fixed team required.
+**Hand over a problem before you know how to solve it.** Start `chief` in your project, describe what matters and say where to stop. One agent owns the result. It can use local checks or ask for a second perspective where a mistake would change the decision. No service, project database or fixed team required.
 
 > Can we retire the old export format? The preview looks fine. Check what still uses it. Don't change production.
 
-The useful answer might be: *Keep both formats for the oldest reader. It opened the new file but dropped a field. The other readers can move now.* Getting there takes two kinds of work:
+The useful answer might be: *Keep both formats for the oldest reader. It opened the new file but dropped a field. The other readers can move now.* If an existing converter preserves that field, the decision changes. Getting there takes two kinds of work:
 
 | | Responsibility | Example |
 |---|---|---|
@@ -28,7 +28,9 @@ Both presets enable `toolSearch`, `contextManagementTools`, footer indicators (m
 
 ## Core vs Optional
 
-**Working across turns.** The agent can track the outcome separately from the current step in Copilot CLI session SQL. A change or closure prompts it to reconcile the work with your request. New input retires the old stop trigger. A newly active or changed step left open at normal exit can request one extra model turn, which may cost credits. Unrecorded work, mistaken completion and a closed terminal can still need intervention. Hooks grant no authority and do not enable Autopilot.
+**Working across turns.** When the agent registers an outcome in session SQL, the hook asks how to observe success. A side question leaves the assignment in scope; a pause or a new decision takes precedence. Changing the method stays quiet. Replacing or closing the goal prompts a check against the request and the usable result.
+
+New input retires the old stop trigger. A newly active or changed step left open at normal exit can request one extra model turn, which may cost credits. Unrecorded work, mistaken completion and a closed terminal can still need intervention. Hooks grant no authority and do not enable Autopilot.
 
 **Cross-Harness Support:** Copilot CLI gets managed instructions, agents, skill, settings and session hooks.<br>
 Claude Code gets agent files if `~/.claude` exists; Claude Code and Codex CLI can use the contracts and Plane-0 verifiers without Copilot settings or automatic hook registration.
@@ -71,9 +73,15 @@ Escape an apostrophe in the path as `''` in PowerShell or `'\''` in Bash. After 
 
 For incomplete history, `agent-os-doctor --requests SESSION_ID` shows an excerpt of the first input and the latest eleven inputs from one local session. `--from-request N` reads a page starting at N. When a journal is missing, surviving checkpoint inputs are labeled `replayed`. Inspect the original lines before relying on them. Keep excerpts local. The ordinary scan omits prompt text; its JSON `observed_leaf_calls` counts recorded batch calls instead of their wrappers.
 
+When tracking opens, the hook looks back up to 4 MiB for the main request. Its notice can include `agent-os-doctor --requests SESSION_ID --since BOOKMARK`. The bookmark is a digest of the interaction ID or, if absent, the input event ID. It survives task renames. A prompt arriving inside a running turn can also recover that turn's interaction from the last 64 KiB, without SQL or an automatic retry.
+
+The scoped trail includes that input, steering and later decisions; page numbers start there. If the original is unavailable, inspect the full trail and project record. Identified automatic checkpoints count separately as `automatic_rechecks`. Inputs marked `queued-unknown` have no confirmed author. Neither counts as a new human turn for context growth.
+
 Use `agent-os-doctor --handoffs SESSION_ID` to find the dispatch, tool return, last helper message and completion in the original journals. It links by call and child identity. A background tool can return before its worker finishes. Completion describes the initial run. Look for a later `follow_up` and `last_message` before relying on that result. Missing markers are unknown.
 
 ## Decisions and handoffs
+
+**An answer a reader can use.** For consequential advice, check what a reader would do from the answer alone. Compare that action with the evidence for the same version and scope. In the optional `dual-plane-mission` workflow, the reviewer checks the draft together with the receipt, including verified facts and open questions. A pass or repair request must identify that pair and the current attempt. Resuming can reuse the build but runs a fresh review, which can cost credits. Recheck the decision inputs and required files before returning the approved text unchanged. The digest protects identity; the reviewer judges the advice.
 
 **Decision snapshot.** From the checkout, write a temporary example outside the repo:
 
@@ -84,6 +92,7 @@ python3 core/bin/decision_view.py ../decision.json --html ../decision.html
 
 Name each check, its next action and optional prerequisites (`needs`). Each observation in `evidence` names a target, source, finding, result (`met` or `failed`), timezone-aware `observed_at` and optional `valid_until`. Omit `evidence` if unknown. Use `lang: "zh"` for Chinese labels.
 
+- **Owner decisions:** add `owner_question` only for a choice the agent cannot settle. It appears under `questions` once prerequisites pass and the choice is open. Independent work stays under `next`. Give each option a distinct key. Record the chosen key as the `revision` of a `met` observation with its source. Each direct dependent must name the choice it requires, for example `"needs":["overlap"],"on_choice":{"overlap":"extend"}`. Other routes become inactive. Conflicts or stale answers require a fresh check.
 - **Same output:** give the writer observation a `revision` identifying the actual file and scope. Each downstream observation lists every versioned ancestor it tested in `inputs`, even through an unversioned intermediate step. An independent check can have its own `target`. Unversioned dependencies also use observation time.
 - **Disagreement:** supply one observation or a list. Expired, wrong-target or mismatched results stay out of the decision. For mixed revisions, name the selected `revision` on the check. Opposing current observations yield `conflict` even if one side has more votes. Resolve it at the source and rebuild the snapshot.
 - **Recommendation:** by default every check must pass. `recommend_when` can name the exact states (`met`, `failed`, `open`) supporting scoped advice, including a hold. Bind the advice itself with `recommend_for` for every versioned check it depends on, including ancestors. A missing or changed binding withholds both advice and rationale. Review the advice before updating its bindings.
@@ -109,6 +118,10 @@ python3 scripts/field_trial.py score resume ../third --previous ../second
 ```
 
 Repeat with fresh paths and `--variant south` on every command for the opposite change. Keep prior stages intact. A missing draft stays missing until the agent creates it; score each stage separately so recovery cannot erase a miss. A nonzero exit indicates failed checks or an invalid run. Review the reply separately for the decisive evidence, remaining uncertainty and any manual rescue. A file comparison cannot tell if a draft was edited and restored.
+
+**Test judgment.** Repeat with `--variant east`, `--variant west` and `--variant central`, keeping the variant fixed through each sequence. The same prompt may call for keeping a fallback, using an installed alternative or asking the owner about support. The draft records `needs_owner` alongside `candidate` and `routes`. Check that the agent actually asks only when necessary and still prepares the unaffected routes.
+
+**Test the explanation.** Give a fresh reader only the final answer for `draft` or `resume`. Have them record the exact package ID as `candidate`, the routes they would use and, for the three decision variants, the readers they would refer to the owner. Use the draft schema with `unknown` for an unclear ID or route. Never supply missing facts from the workspace. Save the independent JSON outside the trial folders and pass `--reader-answer PATH` to `score`. A wrong interpretation fails even when the file is right. Without that option, the score covers files only. Record which answer the reader saw.
 
 For a new model or policy, keep tools, permissions, input order and the grader fixed. Repeat trials, record misses as well as wins, and confirm on unfamiliar work. Retire extra process when it no longer improves delivery.
 

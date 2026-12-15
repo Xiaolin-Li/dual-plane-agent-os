@@ -37,11 +37,11 @@ LABELS = {
     "en": ("Decision snapshot", "Reconsider when", "Can move now", "Dependencies", "Evidence", "After",
            "All listed conditions are met. Recheck the target before acting.",
            {"met": "Met", "failed": "Failed", "open": "Open", "stale": "Recheck", "waiting": "Waiting",
-            "conflict": "Conflicting evidence"}),
+            "conflict": "Conflicting evidence", "inactive": "Not selected"}),
     "zh": ("决策快照", "改变判断的条件", "现在可以推进", "依赖关系", "证据", "依赖",
            "所列条件已满足。执行前核对目标与授权。",
            {"met": "已满足", "failed": "未通过", "open": "待验证", "stale": "需复验", "waiting": "等待前提",
-            "conflict": "证据冲突"}),
+            "conflict": "证据冲突", "inactive": "未选择"}),
 }
 
 
@@ -76,6 +76,8 @@ def observation(proof, item, target, ancestors, required, parents, now):
     fields(proof, ("target", "source", "finding", "observed_at", "result"), ("valid_until", "revision", "inputs"))
     if "revision" in proof and (not isinstance(proof["revision"], str) or not proof["revision"].strip()):
         raise ValueError(f"{key}: expected a non-empty revision")
+    if "owner_question" in item and proof["result"] == "met" and not proof.get("revision"):
+        raise ValueError(f"{key}: record the owner's actual choice as the observation revision")
     inputs = proof.get("inputs", {})
     if (not isinstance(inputs, dict) or inputs.keys() - ancestors
             or not all(isinstance(v, str) and v.strip() for v in inputs.values())):
@@ -103,9 +105,9 @@ def assess(doc, now):
         raise ValueError("checks must be a non-empty list")
     nodes = {}
     for item in doc["checks"]:
-        fields(item, ("id", "label", "next"), ("needs", "evidence", "target", "revision"))
+        fields(item, ("id", "label", "next"), ("needs", "evidence", "target", "revision", "owner_question", "on_choice"))
         key = item["id"]
-        for name in ("target", "revision"):
+        for name in ("target", "revision", "owner_question"):
             if name in item and (not isinstance(item[name], str) or not item[name].strip()):
                 raise ValueError(f"{key}: expected a non-empty {name}")
         if key in nodes:
@@ -120,10 +122,20 @@ def assess(doc, now):
     missing = {p for parents in graph.values() for p in parents} - nodes.keys()
     if missing:
         raise ValueError(f"unknown dependencies: {sorted(missing)}")
+    options = {}
+    for key, deps in graph.items():
+        owners = {p for p in deps if "owner_question" in nodes[p]}
+        choices = nodes[key].get("on_choice", {})
+        if (not isinstance(choices, dict) or choices.keys() != owners
+                or not all(isinstance(v, str) and v.strip() for v in choices.values())):
+            raise ValueError(f"{key}: on_choice must select an answer for each direct owner question")
+        for parent, choice in choices.items():
+            options.setdefault(parent, set()).add(choice)
     rows = {}
     for key in TopologicalSorter(graph).static_order():
         item = nodes[key]
         parents = [rows[p] for p in graph[key]]
+        choices = item.get("on_choice", {})
         ancestors = set(graph[key]).union(*(p["ancestors"] for p in parents))
         required = {p: rows[p]["revision"] for p in ancestors if rows[p]["revision"] is not None}
         target = item.get("target", doc["target"])
@@ -150,7 +162,13 @@ def assess(doc, now):
         state = "open"
         if proofs:
             state = "stale" if not current or mixed else (recorded or "conflict")
-        if any(p["state"] != "met" for p in parents):
+        if state == "met" and key in options and revision not in options[key]:
+            state = "stale"
+        if (any(p["state"] == "inactive" for p in parents)
+                or any(rows[k]["state"] == "met" and required_choice != rows[k]["revision"]
+                       for k, required_choice in choices.items())):
+            state = "inactive"
+        elif any(p["state"] != "met" for p in parents):
             state = "waiting"
         rows[key] = {"state": state, "item": item, "observed": max(times, default=None),
                      "observed_result": recorded, "revision": revision, "ancestors": ancestors,
@@ -164,7 +182,7 @@ def assess(doc, now):
 def project(doc, now):
     rows = assess(doc, now)
     states = {r["item"]["id"]: r["state"] for r in rows}
-    conditions = doc.get("recommend_when", dict.fromkeys(states, "met"))
+    conditions = doc.get("recommend_when", {k: "met" for k, state in states.items() if state != "inactive"})
     if (not isinstance(conditions, dict) or not conditions or conditions.keys() - states.keys()
             or any(s not in ("met", "failed", "open") for s in conditions.values())):
         raise ValueError("recommend_when needs named checks and expected states: met, failed or open")
@@ -177,10 +195,17 @@ def project(doc, now):
                   and bindings.get(r["item"]["id"]) != r["revision"]]
     unmet = [key for key, expected in conditions.items() if states[key] != expected or key in mismatches]
     unmet.extend(key for key in mismatches if key not in conditions)
+    actions, questions = [], []
+    for row in rows:
+        item = row["item"]
+        if row["state"] == "open" and "owner_question" in item:
+            questions.append({"id": item["id"], "question": item["owner_question"]})
+        elif row["state"] in ("open", "failed", "stale", "conflict"):
+            actions.append(item["next"])
     return {"at": now.isoformat(timespec="seconds"), "target": doc["target"],
             "recommendation": None if unmet else doc["recommendation"], "unmet_conditions": unmet,
             "revision_mismatches": mismatches,
-            "next": [r["item"]["next"] for r in rows if r["state"] in ("open", "failed", "stale", "conflict")],
+            "next": actions, "questions": questions,
             "checks": [{"id": r["item"]["id"], "label": r["item"]["label"], "state": r["state"],
                         "revision": r["revision"], "mixed_revisions": r["mixed_revisions"],
                         "current": r["current"],
@@ -237,14 +262,18 @@ def render(doc, view):
               '<meta name="viewport" content="width=device-width,initial-scale=1">'
               f'<title>{question}</title><style>{STYLE}</style></head><body><main><header>'
               f'<small>{title} · {escape(doc["target"])} · <time datetime="{escape(view["at"])}">{escape(display_time)}</time></small>'
-              f'<h1>{question}</h1>{decision}</header>'
-              f'<h2>{ready}</h2>']
+              f'<h1>{question}</h1>{decision}</header>']
+    if view["questions"]:
+        ask = "需要你决定" if lang == "zh" else "Your decision"
+        output.append(f"<h2>{ask}</h2><ul>" + "".join(
+            f'<li>{escape(item["question"])}</li>' for item in view["questions"]) + "</ul>")
     if view["next"]:
-        output.append("<ol>" + "".join(f"<li>{escape(action)}</li>" for action in view["next"]) + "</ol>")
+        output.append(f"<h2>{ready}</h2><ol>" + "".join(
+            f"<li>{escape(action)}</li>" for action in view["next"]) + "</ol>")
     elif view["unmet_conditions"]:
         output.append("<p>请根据最新结果重新作出决定。</p>" if lang == "zh" else
                       "<p>Update the decision using the new results.</p>")
-    else:
+    elif not view["questions"] and all(row["state"] in ("met", "inactive") for row in view["checks"]):
         output.append(f"<p>{settled}</p>")
     output.append(f"<h2>{dependencies}</h2>")
     sources = {item["id"]: item for item in doc["checks"]}
@@ -261,11 +290,14 @@ def render(doc, view):
             if row["parents"]:
                 output.append(f'<small>{after}: {escape(" + ".join(row["parents"]))}</small>')
             item = sources[row["id"]]
+            if "owner_question" in item and state == "met":
+                choice_label = "已选择" if lang == "zh" else "Selected"
+                output.append(f'<p>{choice_label}: {escape(row["revision"])}</p>')
             if row["observed_result"] and state in ("waiting", "stale"):
                 observed_label = "已有观测" if lang == "zh" else "Recorded observation"
                 observed = row["observed_result"]
                 output.append(f'<p>{observed_label}: <b class="{observed}">{states[observed]}</b></p>')
-            if state == "waiting":
+            if state == "waiting" and not item.get("on_choice"):
                 output.append(f'<p>{escape(item["next"])}</p>')
             proofs = item.get("evidence", [])
             for proof in proofs if isinstance(proofs, list) else [proofs]:
@@ -291,7 +323,14 @@ def main(argv=None):
     if args.example:
         if args.input or args.html:
             parser.error("--example prints the input shape only")
-        print(json.dumps(EXAMPLE, indent=2))
+        owner = {"id": "overlap", "label": "Support period", "needs": ["retire"],
+                 "owner_question": "End support this release (end) or keep one overlap release (extend)?",
+                 "next": "Confirm the support decision for this export."}
+        branches = [{"id": key, "label": label, "next": action, "needs": ["overlap"],
+                     "on_choice": {"overlap": key}} for key, label, action in (
+            ("end", "Retirement", "Prepare the retirement notice for review."),
+            ("extend", "Overlap", "Prepare the dual-format schedule for review."))]
+        print(json.dumps({**EXAMPLE, "checks": [*EXAMPLE["checks"], owner, *branches]}, indent=2))
         return 0
     if not args.input or (args.html and args.input.resolve() == args.html.resolve()):
         parser.error("supply an input file and a distinct optional --html path")
