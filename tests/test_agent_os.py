@@ -165,6 +165,18 @@ class TestGuardrails(unittest.TestCase):
             session_doctor.request_trail(self.home / "cp", "session1", since=ref)
         self.assertNotIn(ref, self.execute_work(db, call)["additionalContext"])
 
+    def test_bookmark_normalizes_the_root_but_not_a_redirected_session(self):
+        root = self.home / "cp/session-state"
+        path = root / "one" / "events.jsonl"
+        path.parent.mkdir(parents=True)
+        event = {"type": "user.message", "id": "req", "data": {"content": "Compare"}}
+        path.write_bytes(record_bytes(event))
+        alias = root / ".." / "session-state" / "one" / "events.jsonl"
+        self.assertEqual(guardrails.opening_request(alias), guardrails.request_ref(event))
+        if os.name != "nt":
+            (root / "other").symlink_to(path.parent, target_is_directory=True)
+            self.assertIsNone(guardrails.opening_request(root / "other" / "events.jsonl"))
+
     def test_bookmark_never_uses_a_request_before_clear_or_an_ambiguous_queue(self):
         path = self.home / "events.jsonl"
         request = {"type": "user.message", "id": "one", "data": {"content": "Unrelated task"}}

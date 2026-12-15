@@ -588,9 +588,12 @@ def opening_request(events, *, during_turn=False):
         tags += (b"assistant.turn_", b"session.start", b"session.resume", b"session.shutdown", b"session.idle")
     ceiling = SCAN_STAGES[0] if during_turn else MAX_SCAN_BYTES
     try:
-        if events.resolve(strict=True) != events.absolute():
+        # Windows can expose the home directory through a short path. Keep the session and file literal.
+        root = events.parent.parent.resolve(strict=True)
+        expected = root / events.parent.name / events.name
+        if events.resolve(strict=True) != expected:
             return None
-        with events.open("rb") as stream:
+        with expected.open("rb") as stream:
             end = stream.seek(0, os.SEEK_END)
             lines = _reverse_lines(stream, 0, max(0, end - ceiling), end, SCAN_STAGES,
                                    time.monotonic() + MAX_SCAN_SEC, {"safe_eof": None})
