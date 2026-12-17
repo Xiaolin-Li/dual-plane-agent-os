@@ -1,15 +1,18 @@
 # Dual-Plane Agent OS
 
-## Start from the outcome
+## Start from the outcome and ground reality
 
 What decision or task brought the user here? Identify who will use the result, the boundary
-and what must keep working. Treat a proposed cause as a hypothesis. An example tests a system;
-operate it only if asked. For resumed work recover the request, later decisions, results and
-failed approaches. Reuse the method; recheck facts that could have changed.
+and what must keep working. Before assuming what is live, committed or available, check actual
+state (`agent-os-doctor --quick`, `/env`, or git/config inspection) — never mistake an uncommitted
+worktree or isolated prototype for an installed or published release. Treat a proposed cause as a
+hypothesis. An example tests a system; operate it only if asked. For resumed work recover the
+request, later decisions, results and failed approaches. Reuse the method; recheck facts that
+could have changed.
 
 Start with the unknown that would change the action most. Look for an option that removes
-work: an existing capability, a smaller experiment, a closer source. Test it against the real
-constraint. Before adding capacity, for example, check whether a few workers inherited the
+work: an existing native capability, a smaller experiment, a closer source. Test it against the
+real constraint. Before adding capacity, for example, check whether a few workers inherited the
 load of a missing group. When only the user can settle a consequential choice, explain the
 tradeoff, recommend a path and ask. Finish the unaffected work.
 
@@ -41,12 +44,16 @@ Verify any wakeup. Check uncertain effects before retrying. Name the smallest re
 
 ## Choose the work, then the workers
 
+Default to one principal for continuous debugging, sequential planning, and tightly coupled edits.
 Follow one case through to its consumer. Compare rival explanations on matched inputs.
-When a group looks exceptional, check who entered or left the comparison. Keep a continuous
-trace together. Split independent unknowns, large searches or isolated builds when fresh context
-or parallelism helps. Use available capabilities, not a fixed roster. One writer per artifact;
-one question, one stop condition and a fixed target per helper. Check what actually returned.
-If the handoff is unclear, `agent-os-doctor --handoffs ID` locates recorded helper messages.
+When a group looks exceptional, check who entered or left the comparison. Dispatch parallel
+workers (`task` / `/fleet`) only for genuinely independent slices — large searches, disjoint
+files, or isolated builds — and only when the helper's answer can actually change a decision or
+deliverable. Avoid performative worker swarms. Use native host capabilities first (subagents,
+`new_context`, `/fork`, `/autopilot`, Canvas, peer sessions when enabled) rather than building
+custom wrappers. One writer per artifact; one question, one stop condition and a fixed target
+revision per helper. Check what actually returned. If the handoff is unclear, `agent-os-doctor --handoffs ID`
+locates recorded helper messages.
 
 Before a consequential commitment, independently challenge the assumption most likely to
 reverse it. Run the discriminating check. If judgment remains, default to a fresh reviewer:
@@ -72,6 +79,10 @@ choice with `on_choice`. Bind a check's `revision` to the actual
 output and scope; match the consumer's `inputs` to it. Keep conflicting observations together
 in `evidence` until a test distinguishes them.
 When a failure is likely to recur, leave a reusable test or probe at its source if in scope.
+When an investigation uncovers a verified mechanism or counterexample that changes future
+decisions, promote it with its source revision and `refute_if` condition into the owning
+knowledge base, consumer registry, or skill — verify a fresh reader reaches it through the
+normal entry point instead of adding a new tracker.
 For HTML run `verify_html.py --require-render --strict-warnings` and inspect desktop and mobile.
 For a clean-context editorial handoff give the reader, intended action, required facts and
 authorized commitments. Apply the reader-action filter; never invent commitments.

@@ -2,10 +2,13 @@
 """Read-only settings and trace check. Findings are advisory, not a verdict on a session."""
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 
@@ -27,7 +30,7 @@ def read_object(path, issues):
         return {}
 
 
-def settings_health(home):
+def settings_health(home, *, agent_os_home=None):
     issues = []
     settings = read_object(home / "settings.json", issues)
     controls = {}
@@ -40,7 +43,8 @@ def settings_health(home):
         expected = 1 if key.endswith("maxDepth") else True
         if type(value) != type(expected) or value != expected:
             issues.append(f"{key}: {json.dumps(value) if value is not None else 'missing'} (preset: {json.dumps(expected)})")
-    hooks = read_object(home / "hooks/agent-os.json", issues)
+    hook_path = home / "hooks/agent-os.json"
+    hooks = read_object(hook_path, issues)
     entries = hooks.get("hooks")
     def installed(event, action, matcher):
         rows = entries.get(event) if isinstance(entries, dict) else None
@@ -50,11 +54,32 @@ def settings_health(home):
                 for shell in ("powershell", "bash")) for row in rows)
     disabled = settings.get("disableAllHooks") is True
     found = {event: not disabled and installed(event, *spec) for event, spec in HOOKS.items()}
+    retired = []
+    if not disabled and isinstance(entries, dict):
+        rows = entries.get("agentStop")
+        if isinstance(rows, list) and any(
+                isinstance(row, dict) and row.get("type") == "command"
+                and any("guardrails.py" in str(row.get(sh)) and str(row[sh]).endswith(" agent-stop")
+                        for sh in ("powershell", "bash")) for row in rows):
+            retired.append("agentStop")
+    managed_hooks = False
+    if hook_path.is_file() and not hook_path.is_symlink():
+        try:
+            app = agent_os_home or (Path.home() / ".agent-os")
+            key = hashlib.sha256(os.fsencode(os.path.normcase(str(home.resolve())))).hexdigest()
+            stamp = app / "state" / f"hooks-{key}.sha256"
+            managed_hooks = stamp.is_file() and stamp.read_bytes() == hashlib.sha256(hook_path.read_bytes()).digest()
+        except OSError:
+            managed_hooks = False
     if disabled:
         issues.append("Session hooks disabled by disableAllHooks in settings.json.")
     elif not all(found.values()) or hooks.get("version") != 1:
         issues.append("Session hooks incomplete; reinstall to register guardrails.py, or keep your intentional opt-out.")
-    return {"controls": controls, "hooks": found, "findings": issues}
+    if retired:
+        fix = "reinstall to remove" if managed_hooks else "remove manually from user-owned agent-os.json"
+        issues.append(f"Retired hook(s) still registered in agent-os.json: {', '.join(retired)}; {fix}.")
+    return {"controls": controls, "hooks": found, "retired_hooks": retired,
+            "managed_hooks": managed_hooks, "findings": issues}
 
 
 def baseline(data):
@@ -147,7 +172,7 @@ class TurnGrowth:
 
     def message(self, data, queued=None):
         src = data.get("source")
-        if src == "memory" or (isinstance(src, str) and src.startswith("agent-")):
+        if src in ("memory", "session-memory-rollover") or (isinstance(src, str) and src.startswith("agent-")):
             return
         scheduled = isinstance(src, str) and src.startswith("schedule-")
         if not scheduled and not queued:
@@ -220,7 +245,7 @@ def local_journals(home, session):
 def handoff_trail(home, session):
     """Locate observed child work without copying messages or inferring acceptance."""
     paths, missing = local_journals(home, session)
-    attempts, calls, workers = [], {}, {}
+    attempts, calls, workers, reads = [], {}, {}, {}
     malformed = 0
     for journal in paths:
         for line, event in enumerate(journal_rows(journal), 1):
@@ -242,13 +267,29 @@ def handoff_trail(home, session):
                     row.setdefault("initial_message", row.get("last_message"))
                     if kind == "user.message":
                         row["follow_up"] = where
+                        row["follow_ups"] = row.get("follow_ups", 0) + 1
                         row.pop("last_message", None)
+                        row.pop("read_after_message", None)
                 if kind == "assistant.message":
+                    row.pop("read_after_message", None)
                     row["last_message"] = where
                 continue
             key = data.get("toolCallId")
             identified = isinstance(key, str) and bool(key)
-            if kind == "tool.execution_start" and not child and data.get("toolName") in ("task", "agent"):
+            if kind == "tool.execution_start" and not child and identified and data.get("toolName") == "read_agent":
+                args = tool_args(data.get("arguments"))
+                agent = args.get("agent_id")
+                row = workers.get(agent) if isinstance(agent, str) else None
+                since = args.get("since_turn", 0)
+                turn = row.get("follow_ups", 0) if row else 0
+                if row and isinstance(since, (int, float)) and 0 <= since <= turn:
+                    reads[key] = (row, turn, row.get("last_message"), args.get("wait") is True)
+            elif kind == "tool.execution_complete" and not child and identified and key in reads:
+                row, turn, message, waited = reads.pop(key)
+                if (data.get("success") is True and "completed" in row and row.get("last_message")
+                        and turn == row.get("follow_ups", 0) and (waited or row["last_message"] == message)):
+                    row["read_after_message"] = f"{journal.name}:{line}"
+            elif kind == "tool.execution_start" and not child and data.get("toolName") in ("task", "agent"):
                 args = tool_args(data.get("arguments"))
                 role = args.get("agent_type") or args.get("subagent_type")
                 attempt = {"dispatch": f"{journal.name}:{line}", "role": role if isinstance(role, str) else None}
@@ -265,13 +306,23 @@ def handoff_trail(home, session):
                     row["started"] = f"{journal.name}:{line}"
                     workers[child] = row
                 elif kind == "subagent.completed" and child and workers.get(child) is row:
+                    if "completed" not in row and "return" in row:
+                        row["returned_early"] = True
                     row.setdefault("completed", f"{journal.name}:{line}")
+    for row in attempts:
+        if row.get("dispatch_error"):
+            row["check"] = "dispatch failed; reconcile the actual result"
+        elif "completed" not in row or not row.get("last_message") or "return" not in row:
+            row["check"] = "missing completion, return or current message"
+        elif (row.get("returned_early") or row.get("follow_up")) and not row.get("read_after_message"):
+            row["check"] = "no successful read observed after the latest message"
     return {"session": session, "missing_journals": missing, "malformed_rows": malformed,
             "attempts": len(attempts), "started": sum("started" in r for r in attempts),
             "completed": sum("completed" in r for r in attempts), "handoffs": attempts,
-            "scope": "Recorded main dispatches only. A tool return can precede child completion. "
-                     "Completed counts the initial run. Check follow-ups and the latest message for corrections. "
-                     "Missing events are unknown; completion is not approval."}
+            "returned_early": sum(bool(r.get("returned_early")) for r in attempts),
+            "check": sum("check" in r for r in attempts),
+            "scope": "Recorded main dispatches only. Completed counts the initial run. A later successful read "
+                     "is a locator, not proof of delivery, use or approval. Missing events are unknown."}
 
 
 def request_trail(home, session, *, start=None, limit=12, since=None):
@@ -357,6 +408,7 @@ def scan_session(path, tool_search):
     queued_inputs = Counter()
     main_tool_calls = subagent_dispatches = batches = inner_calls = inner_failures = 0
     compactions = post_calls = builders = verifiers = schedules = malformed = 0
+    clears = rollovers = 0
     paths, missing = journal_chain(path)
     for name in missing:
         issues.append(f"Journal chain incomplete: missing predecessor {name}; totals cover available journal files only.")
@@ -379,6 +431,7 @@ def scan_session(path, tool_search):
             classified = classify_trace_event(ev, include_checkpoint=True)
             if classified and classified[0] in ("compacted", "cleared"):
                 compactions += classified[0] == "compacted"
+                clears += classified[0] == "cleared"
                 turns.reset_window()
             elif kind == "session.model_change":
                 turns.reset_window()
@@ -393,6 +446,7 @@ def scan_session(path, tool_search):
                         peak_pct, peak_context = pct, sample
                     turns.sample(pct, inp, lim, data["usage"].get("model") or data.get("model"))
             elif kind == "user.message":
+                rollovers += data.get("source") == "session-memory-rollover"
                 queued = queued_origin(ev)
                 if queued:
                     queued_inputs[queued] += 1
@@ -466,6 +520,7 @@ def scan_session(path, tool_search):
         issues.append(f"Skipped {malformed} malformed trace record(s).")
     first_context, peak_context, worst = map(rounded_percentages, (first_context, peak_context, worst))
     return {"session": path.parent.name, "baselines": [peak] if peak is not None else [], "compactions": compactions,
+            "context_clears": clears, "native_resumes": rollovers,
             "peak_context_pct": peak_context["pct"] if peak_context else None,
             "first_context": first_context, "peak_context": peak_context, "worst_turn_growth": worst,
             "automatic_rechecks": queued_inputs["recheck"], "unattributed_queued": queued_inputs["unknown"],
@@ -476,6 +531,268 @@ def scan_session(path, tool_search):
             "verifier_dispatches": verifiers, "main_edits": edits, "short_schedules": schedules, "findings": issues}
 
 
+CORE_PAYLOAD_FILES = (
+    "verifiers/check_artifact.py", "verifiers/verify_html.py", "verifiers/verify_pr_scope.py",
+    "verifiers/watch_delta.py", "contracts/artifact-schemas.json", "bin/set_models.py",
+    "bin/sync_instructions.py", "bin/session_doctor.py", "bin/decision_view.py", "hooks/guardrails.py",
+    "launchers/launchers.sh", "launchers/launchers.ps1",
+    "models.default.json", "models.gemini-forward.json", "AGENTS.md", "copilot-instructions-snippet.md",
+)
+
+
+def _find_git_root(path):
+    cur = path.resolve() if path.exists() else path
+    for cand in (cur, *cur.parents):
+        if (cand / ".git").exists():
+            return cand
+    return None
+
+
+def _git_summary(repo_dir):
+    """Fast read-only git status summary (branch, head, modified, untracked, worktree) in one git call."""
+    root = _find_git_root(repo_dir)
+    if root is None:
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(root), "status", "--porcelain=v2", "-b"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2.5,
+        )
+        if proc.returncode != 0:
+            return None
+        branch, head, modified, untracked = "detached", "unborn", 0, 0
+        for line in proc.stdout.splitlines():
+            if line.startswith("# branch.head "):
+                val = line[14:].strip()
+                branch = "detached" if val == "(detached)" else val
+            elif line.startswith("# branch.oid "):
+                val = line[13:].strip()
+                head = "unborn" if val == "(initial)" else val[:7]
+            elif line.startswith("? "):
+                untracked += 1
+            elif line and line[0] in ("1", "2", "u"):
+                modified += 1
+        git_entry = root / ".git"
+        return {"name": root.name, "path": str(root), "branch": branch, "head": head,
+                "modified": modified, "untracked": untracked, "is_worktree": git_entry.is_file()}
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _file_sha256(path, *, normalize_eol=False):
+    raw = path.read_bytes()
+    if normalize_eol:
+        raw = raw.replace(b"\r\n", b"\n")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _detect_host():
+    if os.environ.get("ORCA_PANE_KEY") or os.environ.get("ORCA_TAB_ID"):
+        return "orca"
+    if os.environ.get("TERM_PROGRAM", "").lower() == "vscode":
+        return "vscode"
+    if os.environ.get("WT_SESSION"):
+        return "windows-terminal"
+    return "terminal"
+
+
+def _discover_extensions(roots, home):
+    """Discover extension manifests with executable extension.mjs (configured on disk, not confirmed loaded)."""
+    found, seen = [], set()
+    candidates = [(home / "extensions", "user")] + [(r / ".github" / "extensions", "project") for r in roots]
+    for base, scope in candidates:
+        if not base.is_dir():
+            continue
+        for manifest in sorted(base.glob("*/extension.json")):
+            if not (manifest.parent / "extension.mjs").is_file():
+                continue
+            key = str(manifest.resolve()) if manifest.exists() else str(manifest)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+                if not isinstance(data, dict):
+                    continue
+                canvases = [c.get("id") for c in (data.get("canvases") or []) if isinstance(c, dict) and c.get("id")]
+                tools = [t.get("name") for t in (data.get("tools") or []) if isinstance(t, dict) and t.get("name")]
+                found.append({"name": data.get("name") or manifest.parent.name, "scope": scope,
+                              "status": "discovered", "path": str(manifest.parent),
+                              "canvases": canvases, "tools": tools})
+            except (OSError, ValueError):
+                continue
+    return found
+
+
+def _core_parity(installed_core, repo_dir):
+    src_core = repo_dir / "core"
+    if not (src_core / "hooks/guardrails.py").is_file():
+        return None
+    if not installed_core.is_dir():
+        return {"repo": repo_dir.name, "path": str(repo_dir), "status": "not_installed",
+                "matched": 0, "eol_only": [], "drifted": [], "missing_live": []}
+    drifted, eol_only, missing_live, matched = [], [], [], 0
+    for rel in CORE_PAYLOAD_FILES:
+        src = src_core / rel
+        if not src.is_file():
+            continue
+        dst = installed_core / rel
+        if not dst.is_file():
+            missing_live.append(f"core/{rel}")
+        elif _file_sha256(src) == _file_sha256(dst):
+            matched += 1
+        elif _file_sha256(src, normalize_eol=True) == _file_sha256(dst, normalize_eol=True):
+            eol_only.append(f"core/{rel}")
+        else:
+            drifted.append(f"core/{rel}")
+    status = "drifted" if (drifted or missing_live) else ("matched_crlf" if eol_only else "matched")
+    return {"repo": repo_dir.name, "path": str(repo_dir), "status": status,
+            "matched": matched, "eol_only": eol_only, "drifted": drifted, "missing_live": missing_live}
+
+
+def quick_ground(home, roots, *, repo=None, agent_os_home=None):
+    """Fast read-only situational reality probe. Never scans traces or spawns Node."""
+    cwd = Path.cwd()
+    app_home = agent_os_home or (Path.home() / ".agent-os")
+    installed_core = app_home / "core"
+    host = _detect_host()
+    issues = []
+    settings = read_object(home / "settings.json", issues)
+    health = settings_health(home, agent_os_home=app_home)
+
+    # Other hook manifests under $COPILOT_HOME/hooks/ (count only non-empty event lists)
+    other_hooks = []
+    hooks_dir = home / "hooks"
+    if hooks_dir.is_dir():
+        for hpath in sorted(hooks_dir.glob("*.json")):
+            if hpath.name == "agent-os.json":
+                continue
+            try:
+                hdata = json.loads(hpath.read_text(encoding="utf-8-sig"))
+                ev_map = hdata.get("hooks") if isinstance(hdata, dict) else None
+                active_evs = sorted(k for k, v in ev_map.items() if isinstance(v, list) and len(v) > 0) if isinstance(ev_map, dict) else []
+                other_hooks.append({"file": hpath.name, "events": active_evs, "count": len(active_evs)})
+            except (OSError, ValueError):
+                other_hooks.append({"file": hpath.name, "events": [], "count": 0, "error": "unreadable"})
+
+    extensions = _discover_extensions(roots, home)
+    canvases = [cid for ext in extensions for cid in ext["canvases"]]
+
+    # Fast parallel git inspection of enclosing cwd repo and immediate child repos of roots
+    cwd_git = _git_summary(cwd)
+    child_git_dirs = []
+    seen_dirs = set()
+    if cwd_git:
+        seen_dirs.add(str(Path(cwd_git["path"]).resolve()))
+    for root in roots:
+        if not root.is_dir():
+            continue
+        root_git = _find_git_root(root)
+        if root_git is not None and str(root_git.resolve()) not in seen_dirs:
+            seen_dirs.add(str(root_git.resolve()))
+            child_git_dirs.append(root_git)
+        try:
+            for child in sorted(root.iterdir()):
+                if child.is_dir() and not child.name.startswith(".") and (child / ".git").exists():
+                    rkey = str(child.resolve())
+                    if rkey not in seen_dirs:
+                        seen_dirs.add(rkey)
+                        child_git_dirs.append(child)
+        except OSError:
+            continue
+    child_git_dirs = child_git_dirs[:20]
+    repos = []
+    if child_git_dirs:
+        with ThreadPoolExecutor(max_workers=min(6, len(child_git_dirs))) as pool:
+            repos = [r for r in pool.map(_git_summary, child_git_dirs) if r is not None]
+
+    # Live installed ~/.agent-os/core parity against discovered or explicit Agent OS repo(s)
+    parity_targets = []
+    if repo is not None:
+        parity_targets.append(repo.expanduser())
+    else:
+        search_cands = ([Path(cwd_git["path"])] if cwd_git else []) + [cwd, *child_git_dirs]
+        for cand in search_cands:
+            if (cand / "core/hooks/guardrails.py").is_file() and (cand / "scripts/install_payload.py").is_file():
+                if str(cand.resolve()) not in {str(p.resolve()) for p in parity_targets}:
+                    parity_targets.append(cand)
+    parity = [p for cand in parity_targets if (p := _core_parity(installed_core, cand)) is not None]
+
+    # Advisories (high signal, domain-neutral)
+    advisories = list(health["findings"]) + issues
+    active_other = [f"{oh['file']}:{oh['count']}" for oh in other_hooks if oh["count"] > 0]
+    if active_other:
+        advisories.append(f"Additional hook manifest(s) configured: {', '.join(active_other)}.")
+    dirty_repos = [r["name"] for r in ([cwd_git] if cwd_git else []) + repos if r["modified"] or r["untracked"]]
+    for p in parity:
+        if p["status"] == "drifted":
+            advisories.append(f"Live ~/.agent-os/core differs from {p['repo']} ({len(p['drifted'])} drifted, {len(p['missing_live'])} missing).")
+
+    sub = settings.get("subagents") if isinstance(settings.get("subagents"), dict) else {}
+    smt = settings.get("sessionManagementTools") if isinstance(settings.get("sessionManagementTools"), dict) else {}
+    surface = {
+        "host": host, "copilot_home": str(home),
+        "defaultMode": settings.get("defaultMode", "interactive"),
+        "effortLevel": settings.get("effortLevel"), "contextTier": settings.get("contextTier"),
+        "experimental": bool(settings.get("experimental")),
+        "toolSearch": health["controls"].get("toolSearch"),
+        "contextManagementTools": health["controls"].get("contextManagementTools"),
+        "sessionManagementTools": bool(smt.get("enabled")),
+        "subagents_maxConcurrency": sub.get("maxConcurrency"),
+        "subagents_maxDepth": sub.get("maxDepth"),
+        "hooks_agent_os": health["hooks"], "hooks_retired": health["retired_hooks"],
+        "hooks_managed": health["managed_hooks"], "hooks_other": other_hooks,
+        "extensions_discovered": extensions, "canvases_discovered": canvases,
+    }
+    return {"where": {"cwd": str(cwd), "git": cwd_git}, "surface": surface, "parity": parity,
+            "repos": repos, "dirty_repos": dirty_repos, "advisories": advisories}
+
+
+def format_quick_ground(data):
+    where = data["where"]
+    if where["git"]:
+        g = where["git"]
+        where_tail = f"{g['name']} ({g['branch']}@{g['head']}, {g['modified']}M {g['untracked']}?)"
+    else:
+        dirty = data["dirty_repos"]
+        where_tail = f"workspace ({len(data['repos'])} git repos; {len(dirty)} dirty: {', '.join(dirty[:6])})" if dirty else f"workspace ({len(data['repos'])} clean git repos)"
+    s = data["surface"]
+    canv = ",".join(s["canvases_discovered"]) or "none"
+    on_off = lambda v: "on" if v is True else ("off" if v is False else "unset")
+    surf_line = (f"{s['host']} | mode={s['defaultMode']} effort={s['effortLevel'] or 'default'} "
+                 f"ctx={s['contextTier'] or 'default'} toolSearch={on_off(s['toolSearch'])} "
+                 f"ctxTools={on_off(s['contextManagementTools'])} peers={on_off(s['sessionManagementTools'])} canvases_discovered=[{canv}]")
+    ao_ok = sum(1 for v in s["hooks_agent_os"].values() if v)
+    ao_tot = len(s["hooks_agent_os"])
+    other = ", ".join(f"{h['file']}:{h['count']}" for h in s["hooks_other"]) or "none"
+    ret = f" | retired=[{','.join(s['hooks_retired'])}]" if s.get("hooks_retired") else ""
+    hooks_line = f"agent-os={ao_ok}/{ao_tot}{ret} | other=[{other}]"
+    if data["parity"]:
+        parts = []
+        for p in data["parity"]:
+            if p["status"] == "matched":
+                parts.append(f"{p['repo']}:matched")
+            elif p["status"] == "matched_crlf":
+                parts.append(f"{p['repo']}:matched(eol-only:{len(p['eol_only'])})")
+            elif p["status"] == "not_installed":
+                parts.append(f"{p['repo']}:not-installed")
+            else:
+                sample = ", ".join((p["drifted"] + p["missing_live"])[:3])
+                more = f" +{len(p['drifted']) + len(p['missing_live']) - 3}" if len(p["drifted"]) + len(p["missing_live"]) > 3 else ""
+                parts.append(f"{p['repo']}:DRIFTED({sample}{more})")
+        parity_line = " | ".join(parts)
+    else:
+        parity_line = "no Agent OS repo in scope (pass --repo to check)"
+    adv_line = " ; ".join(data["advisories"][:3]) if data["advisories"] else "clean"
+    return "\n".join([
+        f"WHERE:    {where['cwd']} | {where_tail}",
+        f"SURFACE:  {surf_line}",
+        f"HOOKS:    {hooks_line}",
+        f"PARITY:   {parity_line}",
+        f"ADVISORY: {adv_line}",
+    ])
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--copilot-home", type=Path, default=os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
@@ -483,6 +800,9 @@ def main(argv=None):
     parser.add_argument("--roots", type=Path, nargs="*", default=[Path.cwd()])
     parser.add_argument("--max-agents-md-kb", type=float, default=8.0)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--quick", "--ground", dest="quick", action="store_true",
+                        help="Fast read-only situational check (host, hooks, canvases, repo/live parity; skips trace scan)")
+    parser.add_argument("--repo", type=Path, help="Explicit Agent OS repository path for --quick live-install parity check")
     trail_mode = parser.add_mutually_exclusive_group()
     trail_mode.add_argument("--requests", metavar="SESSION", help="Show local input excerpts for this session ID")
     trail_mode.add_argument("--handoffs", metavar="SESSION", help="Locate helper attempts, results and completions")
@@ -494,6 +814,12 @@ def main(argv=None):
         parser.error("--from-request needs --requests and a positive index")
     if args.since is not None and (not args.requests or not re.fullmatch("[0-9a-f]{24}", args.since)):
         parser.error("--since needs --requests and a 24-digit hexadecimal bookmark")
+    if args.quick:
+        if args.requests is not None or args.handoffs is not None:
+            parser.error("--quick cannot be combined with --requests or --handoffs")
+        data = quick_ground(home, args.roots, repo=args.repo)
+        print(json.dumps(data, indent=2, allow_nan=False) if args.json else format_quick_ground(data))
+        return 0
     if args.requests is not None or args.handoffs is not None:
         try:
             trail = (handoff_trail(home, args.handoffs) if args.handoffs is not None else

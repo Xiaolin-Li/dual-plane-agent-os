@@ -1,4 +1,4 @@
-# Dual-Plane Agent OS · v3.1.0
+# Dual-Plane Agent OS · v3.2.0
 
 **Hand over a problem before you know how to solve it.** Start `chief` in your project, describe what matters and say where to stop. One agent owns the result. It can use local checks or ask for a second perspective where a mistake would change the decision. No service, project database or fixed team required.
 
@@ -30,7 +30,7 @@ Both presets enable `toolSearch`, `contextManagementTools`, footer indicators (m
 
 **Working across turns.** When the agent registers an outcome in session SQL, the hook asks how to observe success. A side question leaves the assignment in scope; a pause or a new decision takes precedence. Changing the method stays quiet. Replacing or closing the goal prompts a check against the request and the usable result.
 
-New input retires the old stop trigger. A newly active or changed step left open at normal exit can request one extra model turn, which may cost credits. Unrecorded work, mistaken completion and a closed terminal can still need intervention. Hooks grant no authority and do not enable Autopilot.
+New input retires the old stop trigger. Standard installation registers four hooks and omits `agentStop` so finished turns never spin on robotic self-checks; if a legacy or custom hook manifest still invokes `guardrails.py agent-stop`, it stays silent unless `AGENT_OS_STOP_CHECK=1` is set. For autonomous multi-step loops prefer Copilot CLI's native `/autopilot`. Hooks grant no authority and do not enable Autopilot.
 
 **Cross-Harness Support:** Copilot CLI gets managed instructions, agents, skill, settings and session hooks.<br>
 Claude Code gets agent files if `~/.claude` exists; Claude Code and Codex CLI can use the contracts and Plane-0 verifiers without Copilot settings or automatic hook registration.
@@ -38,7 +38,7 @@ Claude Code gets agent files if `~/.claude` exists; Claude Code and Codex CLI ca
 | Scope | What it installs |
 |---|---|
 | Core | Four agents (`source-scout`, `deep-builder`, `clean-verifier`, `editorial-designer`), `human-grade-engineering`, Plane-0 verifiers and contracts, shell launchers, presets, and managed instructions. Agents and the skill go under `$COPILOT_HOME` (default `~/.copilot`); agents also go under `~/.claude` if it exists. Runtime tools live under `~/.agent-os/core/`. |
-| `--with-optional` | `dual-plane-mission` (native `@github/copilot-sdk/extension` workflow), `cockpit.py`, `spawn_worker.py` and the continuation hook with its example configuration. |
+| `--with-optional` | `dual-plane-mission` and `adversarial-design` (native `@github/copilot-sdk/extension` workflows), `cockpit.py`, `spawn_worker.py` and the continuation hook with its example configuration. |
 | `--pack vm-ops` (Linux) | VM preflight and background runner, plus `spawn_worker.py` only. |
 | `--prune-optional` | Remove the installed optional files. Pruning takes precedence; the VM background runner requires the spawner. |
 | Core session hooks (`$COPILOT_HOME/hooks/agent-os.json`) | Guard A scans up to 4 MiB of journal for the last observed Main request: isolate I/O at 60%, prepare a handoff at 75%, or narrow the MCP/tool profile if tool definitions alone use at least 30% of the window. An applied trace completion or a summary-count increment confirms compaction; an attempted `preCompact` alone stays silent. The other guards ask before schedules of 15 minutes or less, flag every fourth Main edit to one file and nudge from the third verifier run. |
@@ -68,6 +68,8 @@ chief -i 'Read <abs-path> and check HEAD before taking the next step.'
 ```
 
 Escape an apostrophe in the path as `''` in PowerShell or `'\''` in Bash. After compaction, re-read the living spec. After `/clear`, ask the fresh session to read the handoff path.
+
+`agent-os-doctor --quick` runs a fast read-only situational probe without scanning traces: enclosing repo/workspace dirty status, host surface, active native CLI settings (`toolSearch`, `contextManagementTools`, `sessionManagementTools`), discovered extensions/canvases, managed vs additional/retired hooks, and exact payload parity between `~/.agent-os/core` and a local checkout.
 
 `agent-os-doctor` checks settings, recent traces and instruction size. At a peak of 75% or higher it compares the first and peak observed Main requests, including the first tool-definition baseline and main-agent totals for tool starts and dispatch attempts. It flags tool definitions at 30% of capacity and single user-turn growth of 20 percentage points or more. Use `--days 7 --roots . --json` for a scoped report.
 

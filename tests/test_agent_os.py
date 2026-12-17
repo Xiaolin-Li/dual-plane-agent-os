@@ -78,11 +78,12 @@ class TestGuardrails(unittest.TestCase):
         self.env = dict(os.environ, HOME=temp.name, USERPROFILE=temp.name, COPILOT_HOME=str(self.home / "cp"),
                         AGENT_OS_STATE_DIR=str(self.state))
 
-    def hook(self, event=None, raw=None, **data):
+    def hook(self, event=None, raw=None, env_extra=None, **data):
         cmd = [sys.executable, "-B", REPO_ROOT / "core/hooks/guardrails.py"]
         if event:
             cmd.extend([event, "--state-dir", self.state])
-        proc = subprocess.run(cmd, input=raw if raw is not None else json.dumps(data), env=self.env,
+        env = {**self.env, **(env_extra or {})}
+        proc = subprocess.run(cmd, input=raw if raw is not None else json.dumps(data), env=env,
                               capture_output=True, text=True)
         self.assertEqual((proc.returncode, proc.stderr), (0, ""))
         return json.loads(proc.stdout) if proc.stdout else None
@@ -108,16 +109,19 @@ class TestGuardrails(unittest.TestCase):
     def test_side_question_keeps_context_but_cannot_authorize_a_retry(self):
         db, call = self.ready_work()
         stop = dict(sessionId="session1", stopReason="end_turn", stopHookActive=False)
+        opt_in = {"AGENT_OS_STOP_CHECK": "1"}
         self.assertEqual(self.execute_work(db, call), {"additionalContext": guardrails.SCOPE_CHECK})
         notice = self.hook("user-prompt", sessionId="session1", prompt="By the way, which version?")
         self.assertIn(guardrails.STEERING, notice["additionalContext"])
         self.assertNotIn("private information", json.dumps(notice))
-        self.assertIsNone(self.hook("agent-stop", **stop))
+        self.assertIsNone(self.hook("agent-stop", env_extra=opt_in, **stop))
         self.assertIsNone(self.execute_work(db, call, "UPDATE agent_os_work SET next_step='test the new result'"))
-        self.assertEqual(self.hook("agent-stop", **stop)["decision"], "block")
+        self.assertIsNone(self.hook("agent-stop", **stop))
+        self.assertIsNone(self.execute_work(db, call, "UPDATE agent_os_work SET next_step='verify opt-in retry'"))
+        self.assertEqual(self.hook("agent-stop", env_extra=opt_in, **stop)["decision"], "block")
         followup = self.hook("user-prompt", sessionId="session1", prompt="What about the deadline?")
         self.assertIn(guardrails.STEERING, followup["additionalContext"])
-        self.assertIsNone(self.hook("agent-stop", **stop))
+        self.assertIsNone(self.hook("agent-stop", env_extra=opt_in, **stop))
 
     def test_check_outcome_when_registered_not_on_reads_or_step_changes(self):
         db, call = self.ready_work()
@@ -186,6 +190,91 @@ class TestGuardrails(unittest.TestCase):
             path.write_bytes(b"\n".join(map(record_bytes, [request, last])))
             self.assertIsNone(guardrails.opening_request(path))
 
+    def test_native_rollover_keeps_only_the_original_locator_without_a_second_wakeup(self):
+        db, call = self.ready_work()
+        path = self.home / "cp/session-state/session1/events.jsonl"
+        request = {"type": "user.message", "id": "first", "data": {"content": "private original"}}
+        path.write_bytes(record_bytes(request))
+        self.execute_work(db, call)
+        ref = guardrails.request_ref(request)
+        stop = dict(sessionId="session1", stopReason="end_turn", stopHookActive=False)
+        chain = [
+            {"type": "tool.execution_start", "data": {"toolName": "new_context", "toolCallId": "a"}},
+            {"type": "hook.end", "data": {}},
+            {"type": "session.context_cleared", "data": {"initialMessage": "private continuation"}},
+            {"type": "tool.execution_complete", "data": {"toolCallId": "a", "success": True}},
+            {"type": "assistant.turn_end", "data": {}},
+            {"type": "hook.start", "data": {}},
+        ]
+        path.write_bytes(b"\r\n".join(map(record_bytes, [request, *chain])) + b"\r\n")
+        self.assertIsNone(self.hook("agent-stop", **stop))
+        note = self.hook("user-prompt", sessionId="session1", prompt="private continuation")
+        self.assertIn(ref, note["additionalContext"])
+        self.assertNotIn("private", (self.state / "session-session1.json").read_text())
+        recovery = {"type": "user.message", "data": {"source": "session-memory-rollover",
+                    "interactionId": "automatic", "content": "recovered"}}
+        turn = {"type": "assistant.turn_start", "data": {"interactionId": "automatic", "turnId": "6"}}
+        with path.open("ab") as stream:
+            stream.write(b"\n".join(map(record_bytes, [recovery, turn])) + b"\n")
+        steer = self.hook("user-prompt", sessionId="session1", prompt="Wait")
+        self.assertIn(ref, steer["additionalContext"])
+        original = session_doctor.request_trail(self.home / "cp", "session1", since=ref)
+        self.assertEqual([r["excerpt"] for r in original["requests"]], ["private original"])
+        self.assertIsNone(self.hook("agent-stop", **stop))
+        self.execute_work(db, call, "DELETE FROM agent_os_work")
+        with path.open("ab") as stream:
+            stream.write(record_bytes({"type": "tool.execution_complete", "data": {"result": "x" * 82000}}) + b"\n")
+        self.assertIsNone(self.hook("user-prompt", sessionId="session1", prompt="How?"))
+        with path.open("ab") as stream:
+            stream.write(record_bytes(turn) + b"\n")
+        self.assertNotIn("--since", self.hook("user-prompt", sessionId="session1", prompt="How?")["additionalContext"])
+        self.execute_work(db, call)
+        with path.open("ab") as stream:
+            stream.write(record_bytes(CLEAR) + b"\n")
+        note = self.hook("user-prompt", sessionId="session1", prompt="private continuation")
+        self.assertNotIn(ref, note["additionalContext"])
+        for index, change in [(0, {"agentId": "other"}), (0, {"isReplay": True}),
+                              (3, {"data": {"toolCallId": "a", "success": False}}),
+                              (3, {"data": {"toolCallId": "b", "success": True}}),
+                              (4, {"type": "user.message"}), (0, {})]:
+            with self.subTest(index=index, change=change):
+                trial = list(chain)
+                trial[index] = {**trial[index], **change}
+                path.write_bytes(b"\n".join(map(record_bytes, trial)))
+                state = {"work_origin": ref}
+                guardrails.prompt_notice(state, path, None, None, prompt="private continuation" if change else "new")
+                self.assertNotIn("work_origin", state)
+                if change:
+                    self.assertFalse(guardrails.native_rollover(path))
+        big = {"type": "session.info", "data": {"value": "x" * (guardrails.MAX_SCAN_BYTES + 1)}}
+        for events, keep in [([CLEAR, compaction()], False), ([dict(CLEAR, isReplay=True)], True),
+                             ([dict(CLEAR, data={"agentTaskId": "child"})], True),
+                             ([CLEAR, *chain], False), ([CLEAR, big, *chain], False),
+                             ([big, request, *chain], True)]:
+            path.write_bytes(b"\n".join(map(record_bytes, events)))
+            state = {"work_origin": ref}
+            guardrails.prompt_notice(state, path, None, None, prompt="private continuation")
+            self.assertEqual("work_origin" in state, keep)
+
+    def test_long_turn_reports_each_threshold_before_the_next_prompt_without_consuming_reset(self):
+        path = self.home / "cp/session-state/session1/events.jsonl"
+        path.parent.mkdir(parents=True)
+        args = dict(sessionId="session1", toolName="task", toolArgs={"agent_type": "source-scout"},
+                    toolResult={"resultType": "success"})
+        path.write_bytes(record_bytes(usage_record(61000)) + b"\n")
+        self.assertIsNone(self.hook("post-tool", **{**args, "toolResult": {"resultType": "failure"}}))
+        self.assertIn("context budget", self.hook("post-tool", **args)["additionalContext"])
+        self.assertIsNone(self.hook("post-tool", **args))
+        self.assertIsNone(self.hook("user-prompt", sessionId="session1"))
+        with path.open("ab") as stream:
+            stream.write(record_bytes(usage_record(79000)) + b"\n")
+        self.assertIn("context handoff", self.hook("post-tool", **args)["additionalContext"])
+        self.assertIsNone(self.hook("user-prompt", sessionId="session1"))
+        with path.open("ab") as stream:
+            stream.write(record_bytes(compaction()) + b"\n" + record_bytes(usage_record(12000)))
+        self.assertIsNone(self.hook("post-tool", **args))
+        self.assertIn(guardrails.ANCHOR, self.hook("user-prompt", sessionId="session1")["additionalContext"])
+
     def test_untracked_steering_finds_the_current_request_without_arming_a_restart(self):
         path = self.home / "cp/session-state/session1/events.jsonl"
         path.parent.mkdir(parents=True)
@@ -250,64 +339,71 @@ class TestGuardrails(unittest.TestCase):
     def test_unfinished_step_rechecks_once_only_for_its_request(self):
         db, call = self.ready_work()
         stop = dict(sessionId="session1", stopReason="end_turn", stop_hook_active=False)
-        self.assertIsNone(self.hook("agent-stop", **stop))
+        opt_in = {"AGENT_OS_STOP_CHECK": "1"}
+        self.assertIsNone(self.hook("agent-stop", env_extra=opt_in, **stop))
         self.execute_work(db, call)
-        self.assertIsNone(self.hook("agent-stop", agentId="child", **stop))
-        self.assertIsNone(self.hook("agent-stop", **{**stop, "sessionId": "other"}))
-        result = self.hook("agent-stop", **stop)
+        # Default stop behavior is silent so completed turns never trigger an empty checkpoint spin.
+        self.assertIsNone(self.hook("agent-stop", **stop))
+        self.execute_work(db, call, "UPDATE agent_os_work SET next_step='verify opt-in'")
+        self.assertIsNone(self.hook("agent-stop", env_extra=opt_in, agentId="child", **stop))
+        self.assertIsNone(self.hook("agent-stop", env_extra=opt_in, **{**stop, "sessionId": "other"}))
+        result = self.hook("agent-stop", env_extra=opt_in, **stop)
         self.assertEqual(result["decision"], "block")
         self.assertNotIn("private information", result["reason"])
-        self.assertIsNone(self.hook("agent-stop", **stop))
+        self.assertIsNone(self.hook("agent-stop", env_extra=opt_in, **stop))
         self.execute_work(db, call, "UPDATE agent_os_work SET next_step='next'")
-        self.assertIsNone(self.hook("agent-stop", **{**stop, "stop_hook_active": True}))
+        self.assertIsNone(self.hook("agent-stop", env_extra=opt_in, **{**stop, "stop_hook_active": True}))
         self.execute_work(db, call)
         db.execute("DELETE FROM agent_os_work")
         db.commit()
-        self.assertIsNone(self.hook("agent-stop", **stop))
+        self.assertIsNone(self.hook("agent-stop", env_extra=opt_in, **stop))
 
     def test_new_input_or_interruption_retires_pending_step(self):
         db, call = self.ready_work()
         stop = dict(sessionId="session1", stopReason="end_turn", stopHookActive=False)
+        opt_in = {"AGENT_OS_STOP_CHECK": "1"}
         self.execute_work(db, call)
         self.hook("user-prompt", sessionId="session1", prompt="Pause")
-        self.assertIsNone(self.hook("agent-stop", **stop))
+        self.assertIsNone(self.hook("agent-stop", env_extra=opt_in, **stop))
         self.execute_work(db, call, "UPDATE agent_os_work SET next_step='next'")
-        self.assertIsNone(self.hook("agent-stop", **{**stop, "stopReason": "cancelled"}))
+        self.assertIsNone(self.hook("agent-stop", env_extra=opt_in, **{**stop, "stopReason": "cancelled"}))
         for changed in ({"agentId": "child"}, {"toolResult": {"resultType": "failure"}}):
             self.execute_work(db, {**call, **changed}, "UPDATE agent_os_work SET next_step=next_step||'a'")
-            self.assertIsNone(self.hook("agent-stop", **stop))
+            self.assertIsNone(self.hook("agent-stop", env_extra=opt_in, **stop))
         self.hook("pre-tool", **call)
         self.hook("user-prompt", sessionId="session1", prompt="New scope")
         db.executescript(call["toolArgs"]["query"])
         self.hook("post-tool", **call)
-        self.assertIsNone(self.hook("agent-stop", **stop))
+        self.assertIsNone(self.hook("agent-stop", env_extra=opt_in, **stop))
 
     def test_only_a_real_current_record_change_can_resume(self):
         db, call = self.ready_work()
         stop = dict(sessionId="session1", stopReason="end_turn", stopHookActive=False)
+        opt_in = {"AGENT_OS_STOP_CHECK": "1"}
         db.executescript(call["toolArgs"]["query"])
         for sql in ("SELECT '; INSERT INTO agent_os_work'", "UPDATE agent_os_work SET outcome=outcome",
                     "INSERT INTO agent_os_work(rowid,outcome,next_step) VALUES(1,'B','B') ON CONFLICT DO NOTHING"):
             self.execute_work(db, call, sql)
-            self.assertIsNone(self.hook("agent-stop", **stop))
+            self.assertIsNone(self.hook("agent-stop", env_extra=opt_in, **stop))
         self.execute_work(db, call, "UPDATE agent_os_work SET outcome='B',next_step='B' WHERE rowid=1")
-        self.assertEqual(self.hook("agent-stop", **stop)["decision"], "block")
+        self.assertEqual(self.hook("agent-stop", env_extra=opt_in, **stop)["decision"], "block")
 
     def test_native_todos_only_resume_newly_active_work(self):
         db, call = self.ready_work()
         stop = dict(sessionId="session1", stopReason="end_turn", stop_hook_active=False)
+        opt_in = {"AGENT_OS_STOP_CHECK": "1"}
         db.executescript("CREATE TABLE todos(id TEXT PRIMARY KEY,title TEXT,description TEXT,status TEXT);"
                          "INSERT INTO todos VALUES ('old','other',NULL,'in_progress');")
         self.execute_work(db, call, "INSERT INTO todos VALUES ('new','verify',NULL,'pending')")
-        self.assertIsNone(self.hook("agent-stop", **stop))
+        self.assertIsNone(self.hook("agent-stop", env_extra=opt_in, **stop))
         for status in ("done", "blocked"):
             self.execute_work(db, call, "UPDATE todos SET status='in_progress' WHERE id='new'")
             self.execute_work(db, call, f"UPDATE todos SET status='{status}' WHERE id='new'")
-            self.assertIsNone(self.hook("agent-stop", **stop))
+            self.assertIsNone(self.hook("agent-stop", env_extra=opt_in, **stop))
         self.execute_work(db, call, "UPDATE todos SET status='in_progress' WHERE id='new'")
         self.execute_work(db, call, "SELECT * FROM todos")
-        self.assertEqual(self.hook("agent-stop", **stop)["decision"], "block")
-        self.assertIsNone(self.hook("agent-stop", **stop))
+        self.assertEqual(self.hook("agent-stop", env_extra=opt_in, **stop)["decision"], "block")
+        self.assertIsNone(self.hook("agent-stop", env_extra=opt_in, **stop))
 
     def test_flag_is_consumed_once_in_its_own_session(self):
         self.assertIsNone(self.hook(hook_event_name="PreCompact", session_id="abc"))
@@ -1392,6 +1488,51 @@ class TestSessionDoctor(unittest.TestCase):
                              ("events.jsonl:3", "events.jsonl:5", "events.jsonl:6"))
             self.assertNotIn("lost a field", str(corrected))
 
+    def test_receipt_must_follow_the_latest_message_and_cover_its_turn(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td)
+            path = home / "session-state" / "one" / "events.jsonl"
+            path.parent.mkdir(parents=True)
+            rows = []
+            def event(kind, agentId=None, **data):
+                rows.append({"type": kind, "agentId": agentId, "data": data})
+            def read(key, success, since=0):
+                event("tool.execution_start", toolCallId=key, toolName="read_agent",
+                      arguments={"agent_id": "x", "since_turn": since})
+                event("tool.execution_complete", toolCallId=key, success=success)
+            def trail():
+                path.write_bytes(b"\n".join(map(record_bytes, rows)))
+                return session_doctor.handoff_trail(home, "one")
+            event("tool.execution_start", toolCallId="a", toolName="task")
+            event("subagent.started", "x", toolCallId="a")
+            event("tool.execution_complete", toolCallId="a", success=True)
+            event("tool.execution_start", toolCallId="pending", toolName="read_agent",
+                  arguments={"agent_id": "x", "wait": True})
+            event("assistant.message", "x", content="private")
+            event("subagent.completed", "x", toolCallId="a")
+            read("a1", False)
+            self.assertEqual(trail()["check"], 1)
+            event("tool.execution_complete", toolCallId="pending", success=True)
+            self.assertEqual(trail()["check"], 0)
+            event("tool.execution_start", toolCallId="old", toolName="read_agent",
+                  arguments={"agent_id": "x", "wait": True})
+            event("user.message", "x", content="fix")
+            event("assistant.message", "x", content="private correction")
+            event("tool.execution_complete", toolCallId="old", success=True)
+            read("a3", True, 2)
+            self.assertEqual(trail()["check"], 1)
+            read("a4", True, 1)
+            result = trail()
+            self.assertEqual((result["returned_early"], result["check"]), (1, 0))
+            self.assertNotIn("private", str(result))
+
+    def test_native_resume_is_not_another_user_request(self):
+        prompt = {"type": "user.message", "data": {"content": "investigate"}}
+        resume = {"type": "user.message", "data": {"source": "session-memory-rollover", "content": "continue"}}
+        result = self.report(prompt, usage_record(20000), CLEAR, resume, usage_record(10000), usage_record(52000))
+        self.assertEqual((result["native_resumes"], result["context_clears"], result["compactions"]), (1, 1, 0))
+        self.assertEqual(result["worst_turn_growth"]["turn"], 1)
+
     def test_request_trail_keeps_human_decisions_and_steering_outside_the_normal_scan(self):
         with tempfile.TemporaryDirectory() as td:
             home = pathlib.Path(td)
@@ -1786,6 +1927,62 @@ class TestSessionDoctor(unittest.TestCase):
             self.assertEqual(after["oversized_instructions"], [])
             self.assertNotIn("Main sprawl", str(after))
 
+
+    def test_quick_ground_reports_surface_parity_hooks_and_canvases(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td)
+            cp, app, ws, fake_repo = home / "cp", home / ".agent-os", home / "ws", home / "repo"
+            (cp / "hooks").mkdir(parents=True)
+            (cp / "settings.json").write_text(json.dumps({
+                "toolSearch": True, "contextManagementTools": True, "effortLevel": "xhigh",
+                "contextTier": "long_context", "sessionManagementTools": {"enabled": False},
+                "footer": {"showModelEffort": True, "showContextWindow": True, "showYolo": True, "showSchedules": True},
+                "subagents": {"maxDepth": 1, "maxConcurrency": 4},
+            }))
+            hooks = {key: [dict(type="command", matcher=matcher, powershell=f"guardrails.py {action}",
+                                bash=f"guardrails.py {action}")] for key, (action, matcher) in guardrails.HOOKS.items()}
+            hooks["agentStop"] = [dict(type="command", powershell="guardrails.py agent-stop", bash="guardrails.py agent-stop")]
+            (cp / "hooks/agent-os.json").write_text(json.dumps({"version": 1, "hooks": hooks}))
+            # Empty arrays count as 0 active events; non-empty entries count accurately.
+            (cp / "hooks/other.json").write_text(json.dumps({
+                "version": 1, "hooks": {"Stop": [], "PreToolUse": [{"type": "command", "bash": "echo hi"}]}
+            }))
+            # Executable extension is discovered; manifest without extension.mjs is ignored.
+            ext = ws / ".github/extensions/demo-ext"
+            ext.mkdir(parents=True)
+            (ext / "extension.json").write_text(json.dumps({
+                "name": "demo-ext", "canvases": [{"id": "demo-canvas"}], "tools": [{"name": "demo_tool"}],
+            }))
+            (ext / "extension.mjs").write_text("export default {};\n")
+            dead_ext = ws / ".github/extensions/broken"
+            dead_ext.mkdir(parents=True)
+            (dead_ext / "extension.json").write_text(json.dumps({"name": "broken", "canvases": [{"id": "ghost"}]}))
+            # Build a minimal repo with one non-payload file inside core/ and one CRLF-only vs one drifted file.
+            for rel in session_doctor.CORE_PAYLOAD_FILES:
+                src = fake_repo / "core" / rel
+                dst = app / "core" / rel
+                src.parent.mkdir(parents=True, exist_ok=True)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                src.write_bytes(b"line1\nline2\n")
+                dst.write_bytes(b"line1\nline2\n")
+            (fake_repo / "core/scratch_non_payload.txt").write_text("ignored\n")
+            (app / "core/hooks/guardrails.py").write_bytes(b"line1\r\nline2\r\n")
+            with mock.patch.dict(os.environ, {"ORCA_PANE_KEY": "", "ORCA_TAB_ID": "", "WT_SESSION": "wt-1"}, clear=False):
+                data = session_doctor.quick_ground(cp, [ws], repo=fake_repo, agent_os_home=app)
+            self.assertEqual(data["surface"]["host"], "windows-terminal")
+            self.assertEqual(data["surface"]["canvases_discovered"], ["demo-canvas"])
+            self.assertEqual(data["surface"]["hooks_retired"], ["agentStop"])
+            self.assertFalse(data["surface"]["hooks_managed"])
+            self.assertEqual(data["surface"]["hooks_other"][0]["count"], 1)
+            self.assertEqual(data["parity"][0]["status"], "matched_crlf")
+            self.assertEqual(data["parity"][0]["drifted"], [])
+            self.assertEqual(data["parity"][0]["missing_live"], [])
+            self.assertTrue(any("remove manually from user-owned agent-os.json" in a for a in data["advisories"]))
+            # Enclosing git repo works even from a deep subdirectory like core/hooks.
+            self.assertEqual(session_doctor._git_summary(REPO_ROOT / "core/hooks")["name"], REPO_ROOT.name)
+            text = session_doctor.format_quick_ground(data)
+            for needle in ("WHERE:", "SURFACE:", "canvases_discovered=[demo-canvas]", "retired=[agentStop]", "other.json:1", "matched(eol-only:1)"):
+                self.assertIn(needle, text)
 
 class TestVerifyHtml(unittest.TestCase):
     def test_nondefault_tab_overflow_is_not_hidden_by_the_first_tab(self):
@@ -3074,8 +3271,7 @@ sys.exit(1 if action == os.environ['SCENARIO'] else 0)
             self.assertEqual(set(manifest), {"version", "hooks"})
             self.assertEqual(manifest["version"], 1)
             events = {"preCompact": ("pre-compact", None), "userPromptSubmitted": ("user-prompt", None),
-                      "preToolUse": ("pre-tool", "manage_schedule|sql"), "postToolUse": ("post-tool", "edit|apply_patch|task|sql"),
-                      "agentStop": ("agent-stop", None)}
+                      "preToolUse": ("pre-tool", "manage_schedule|sql"), "postToolUse": ("post-tool", "edit|apply_patch|task|sql")}
             self.assertEqual(set(manifest["hooks"]), set(events))
             for name, (action, matcher) in events.items():
                 entry, = manifest["hooks"][name]

@@ -19,9 +19,8 @@ ANCHOR = ("[agent-os post-compaction anchor] Before editing or starting another 
 BRAKE = ("Short-interval recurring schedule (<=15m) replays full session context every tick. For PRs/CI/builds prefer "
          "event-driven polling (watch_delta.py, async shell, or PR watch tools), or approve if you explicitly want a recurring reminder.")
 HOOKS = {"preCompact": ("pre-compact", None), "userPromptSubmitted": ("user-prompt", None),
-         "preToolUse": ("pre-tool", "manage_schedule|sql"), "postToolUse": ("post-tool", "edit|apply_patch|task|sql"),
-         "agentStop": ("agent-stop", None)}
-EVENTS = {**{k.lower(): v[0] for k, v in HOOKS.items()}, "userpromptsubmit": "user-prompt"}
+         "preToolUse": ("pre-tool", "manage_schedule|sql"), "postToolUse": ("post-tool", "edit|apply_patch|task|sql")}
+EVENTS = {**{k.lower(): v[0] for k, v in HOOKS.items()}, "userpromptsubmit": "user-prompt", "agentstop": "agent-stop"}
 UNITS = {"s": 1, "sec": 1, "m": 60, "min": 60, "h": 3600, "hr": 3600, "d": 86400, "day": 86400}
 
 
@@ -167,9 +166,9 @@ def tool_token_count(ev):
 def classify_trace_event(ev, *, include_checkpoint=False):
     if not isinstance(ev, dict) or not isinstance(data := ev.get("data"), dict):
         return None
-    if ev.get("checkpoint") is True and not include_checkpoint:
+    if (ev.get("checkpoint") is True or ev.get("isReplay") is True) and not include_checkpoint:
         return None
-    if any(obj.get("agentId") or obj.get("agent_id") for obj in (ev, data)):
+    if data.get("agentTaskId") or any(obj.get("agentId") or obj.get("agent_id") for obj in (ev, data)):
         return None
     if ev.get("type") == "session.context_cleared":
         return ("cleared", None, None)
@@ -306,7 +305,9 @@ def scan_context_delta(events_path, floor_pos=0, floor_fp=None, need_reset_scan=
             lines = _reverse_lines(stream, base, stop, size, stages, deadline, delta)
             for line, pos in lines:
                 tail = pos == size and delta["safe_eof"] != size
-                if not tail and not any(tag in line for tag in
+                find_origin = (reconcile_window and delta["cleared_pos"] is not None
+                               and "prior_request" not in delta and b"user.message" in line)
+                if not tail and not find_origin and not any(tag in line for tag in
                                         (b"session.usage_record", b"session.compaction_complete", b"session.context_cleared")):
                     continue
                 try:
@@ -319,6 +320,13 @@ def scan_context_delta(events_path, floor_pos=0, floor_fp=None, need_reset_scan=
                     delta["safe_eof"] = size
                 if base == size:
                     break
+                if (find_origin and isinstance(ev, dict) and ev.get("type") == "user.message"
+                        and isinstance(data := ev.get("data"), dict)
+                        and not (ev.get("checkpoint") or ev.get("isReplay") or data.get("agentTaskId"))
+                        and not any(obj.get(k) for obj in (ev, data) for k in ("agentId", "agent_id"))
+                        and data.get("source") in (None, "user") and data.get("delivery") != "steering"
+                        and not queued_origin(ev)):
+                    delta["prior_request"] = request_ref(ev)
                 record = classify_trace_event(ev)
                 if not record:
                     continue
@@ -332,9 +340,12 @@ def scan_context_delta(events_path, floor_pos=0, floor_fp=None, need_reset_scan=
                 if reconcile_window:
                     if kind == "compacted":
                         delta["compacted_count"] += 1
-                    elif kind == "cleared" and delta["cleared_pos"] is None:
-                        delta["cleared_pos"] = pos
-                        delta["cleared_start"] = rec_start
+                    elif kind == "cleared":
+                        if delta["cleared_pos"] is None:
+                            delta["cleared_pos"] = pos
+                            delta["cleared_start"] = rec_start
+                        else:
+                            delta["multiple_clears"] = True
                 if delta["window_reset"] is not None:
                     if not reconcile_window and delta["failed_pos"] is not None:
                         break
@@ -402,6 +413,7 @@ def _budget_from_delta(state, events, delta, stage, note):
         return note
     _, inp, lim = usage
     pct = (inp / lim) * 100.0
+    early = _as_int(state.pop("early_stage", None)) or 0
     if pct < 50 and stage != 0:
         state["context_stage"] = 0
         set_cursor(state, events, delta["usage_pos"])
@@ -410,12 +422,32 @@ def _budget_from_delta(state, events, delta, stage, note):
             if pct >= threshold and stage < threshold:
                 state["context_stage"] = threshold
                 set_cursor(state, events, delta["usage_pos"])
+                if early >= threshold and not note and not delta["window_reset"] and not delta["file_reset"]:
+                    return None
                 budget = context_notice(threshold, pct, inp, lim, is_builder=os.environ.get("AGENT_OS_ROLE") == "builder",
                                         tool_tokens=delta["tool_tokens"])
                 return f"{note}\n{budget}" if note else budget
     if note:
         set_cursor(state, events, delta["usage_pos"])  # Confirmed trace with a below-threshold post-reset sample.
     return note
+
+
+def milestone_notice(state, events):
+    """Sample the tail between user prompts without advancing the lifecycle cursor."""
+    stage = max(_as_int(state.get(k)) or 0 for k in ("context_stage", "early_stage"))
+    if stage >= 75 or not events.is_file():
+        return None
+    delta = scan_context_delta(events, max_bytes=256 * 1024)
+    sample = delta and delta["usage"]
+    if not sample or sample[0] != "usage":
+        return None
+    _, inp, lim = sample
+    pct = inp / lim * 100
+    for threshold in (75, 60):
+        if pct >= threshold > stage:
+            state["early_stage"] = threshold
+            return context_notice(threshold, pct, inp, lim, tool_tokens=delta["tool_tokens"])
+    return None
 
 
 def context_budget(state, events, count=None):
@@ -438,11 +470,49 @@ def summary_count(workspace):
             return int(match[1])
 
 
-def prompt_notice(state, events, count, flag_data):
+def native_rollover(events, *, prompt=None, reset_pos=None):
+    """Recognize only the just-finished host handoff, never a clear or a quoted instruction."""
+    try:
+        with events.open("rb") as stream:
+            end = stream.seek(0, os.SEEK_END)
+            lines = _reverse_lines(stream, 0, max(0, end - SCAN_STAGES[0]), end, SCAN_STAGES,
+                                   time.monotonic() + .1, {"safe_eof": None})
+            chain = []
+            for line, pos in lines:
+                ev = json.loads(line)
+                if not isinstance(ev, dict) or not isinstance(data := ev.get("data"), dict):
+                    return False
+                if ev.get("checkpoint") or ev.get("isReplay"):
+                    return False
+                if any(obj.get(k) for obj in (ev, data) for k in ("agentId", "agent_id", "agentTaskId")):
+                    continue
+                if ev.get("type") in ("hook.start", "hook.end"):
+                    continue
+                if ev.get("type") != ("assistant.turn_end", "tool.execution_complete",
+                                     "session.context_cleared", "tool.execution_start")[len(chain)]:
+                    return False
+                if len(chain) == 2 and reset_pos is not None and pos != reset_pos:
+                    return False
+                chain.append(data)
+                if len(chain) == 4:
+                    _, result, clear, start = chain
+                    key = start.get("toolCallId")
+                    initial = clear.get("initialMessage")
+                    return (start.get("toolName") == "new_context" and isinstance(key, str) and bool(key)
+                            and result.get("toolCallId") == key and result.get("success") is True
+                            and isinstance(initial, str) and bool(initial)
+                            and (prompt is None or initial == prompt))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return False
+
+
+def prompt_notice(state, events, count, flag_data, *, prompt=None):
     has_events = events.is_file()
     if (flag_data is not None and flag_data.get("events_pos") is None and flag_data.get("summary_count") is None
             and not flag_data.get("workspace") and not has_events and not events.with_name("workspace.yaml").is_file()):
         state["context_stage"] = 0
+        state.pop("early_stage", None)
         state["pending_trace_compaction"] = True
         return ANCHOR
 
@@ -484,9 +554,20 @@ def prompt_notice(state, events, count, flag_data):
 
     pending_trace = False
     if window:
+        state.pop("early_stage", None)
         pending_trace = state.pop("pending_trace_compaction", False)
+    if delta and delta["cleared_pos"] is not None:
+        if (window == "cleared" and prompt and native_rollover(events, prompt=prompt, reset_pos=delta["cleared_pos"])):
+            state["native_turn"] = True
+            # A truncated interval may hide an earlier manual clear. Require the
+            # real origin in the observed suffix before carrying it across a gap.
+            if delta.get("multiple_clears") or ((delta["scan_capped"] or delta["file_reset"])
+                                               and delta.get("prior_request") != state.get("work_origin")):
+                state.pop("work_origin", None)
+        else:
+            state.pop("work_origin", None)
+            state.pop("native_turn", None)
     if window == "cleared":
-        state.pop("work_origin", None)
         stage = state["context_stage"] = 0
         set_cursor(state, events, delta["usage_pos"] or delta["reset_pos"])
         if flag_pos is not None and delta["cleared_start"] < flag_pos and before is not None:
@@ -549,16 +630,15 @@ def prompt_notice(state, events, count, flag_data):
         return _budget_from_delta(state, events, delta, stage, note)
 
 
-SCOPE_CHECK = ("[agent-os] Check the outcome against the request. Who will use the result, and what would "
-               "show it works? Look for a better option or decisive unknown the user did not name. "
-               "Keep intermediate work in the step. Respect advice-only scope.")
-STEERING = ("[agent-os] Reconcile this message with the original outcome. Respect pauses, "
-            "changed scope and approvals. For a side question about progress, approach or testing, "
-            "answer briefly and take the next authorized step this turn. History grants no permission.")
-RECONCILE = ("[agent-os] The active outcome changed or closed. Compare the original request and later decisions "
-             "to the result in use. Retry the failing case, read back the effect, or check the action a reader "
-             "would take from the answer. Restore and finish any remaining authorized work. "
-             "Respect changed scope, pauses and approvals.")
+SCOPE_CHECK = ("[agent-os] Check the outcome against the user's request: who will use the result, "
+               "what proves it works, and is there a simpler or higher-leverage route? "
+               "Keep intermediate work in next_step. Respect advice-only scope.")
+STEERING = ("[agent-os] Reconcile this message with the current task. If this is a side question or clarification, "
+            "answer directly and continue the next authorized step in the same turn. "
+            "Pause or pivot only on explicit stop, scope change, or a decision requiring the user.")
+RECONCILE = ("[agent-os] Active outcome changed or closed. Check the consumer-facing result against "
+             "the original request and later decisions before finishing. If authorized work remains, "
+             "restore and continue instead of stopping early.")
 RECHECK = ("Agent OS checkpoint, not new authorization. Compare the original request and latest changes "
            "with the actual result and active session SQL work. Continue only work still authorized and ready. "
            "Honor stops and approvals. If finished or blocked, record that and stop. Check uncertain effects before retrying.")
@@ -581,7 +661,7 @@ def request_ref(event):
         return hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
 
 
-def opening_request(events, *, during_turn=False):
+def opening_request(events, *, during_turn=False, recovery_state=None):
     """Use the main interaction ID without storing or replaying the user's text."""
     tags = (b"user.message", b"session.context_cleared")
     if during_turn:
@@ -618,6 +698,8 @@ def opening_request(events, *, during_turn=False):
                         return request_ref(event) if str(data.get("turnId", "")).isdigit() and int(data["turnId"]) > 0 else None
                     if kind in ("assistant.turn_end", "user.message", "session.start", "session.resume",
                                 "session.shutdown", "session.idle"):
+                        if recovery_state is not None:
+                            recovery_state.pop("native_turn", None)
                         return None
                     continue
                 if kind != "user.message" or data.get("delivery") == "steering" or queued_origin(event) == "recheck":
@@ -679,6 +761,9 @@ def handle(event, ev, root):
     flag, path = root / f"compacted-{sid}.flag", root / f"session-{sid}.json"
     cp = Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot").expanduser()
     database = cp / "session-state" / sid / "session.db"
+    events = database.with_name("events.jsonl")
+    result = ev.get("toolResult")
+    succeeded = isinstance(result, dict) and result.get("resultType") == "success"
     work_call = name == "sql" and event in ("pre-tool", "post-tool")
     if work_call:
         call_id = ev.get("toolCallId")
@@ -690,7 +775,6 @@ def handle(event, ev, root):
             return
     elif event in ("pre-compact", "user-prompt"):
         workspace = cp / "session-state" / sid / "workspace.yaml"
-        events = workspace.with_name("events.jsonl")
         if event == "user-prompt" and not any(p.is_file() for p in (workspace, flag, events, path)):
             return
     elif event == "post-tool":
@@ -698,7 +782,10 @@ def handle(event, ev, root):
             return
         files = edit_paths(name, args, ev.get("cwd"))
         role = args.get("agent_type") or args.get("subagent_type")
-        if not files and not (name in ("task", "agent") and role == "clean-verifier" and args.get("mode") != "background"):
+        if isinstance(result, dict) and result.get("resultType") not in (None, "success"):
+            return
+        verifier = role == "clean-verifier" and args.get("mode") != "background"
+        if not files and (name not in ("task", "agent") or (not verifier and not (succeeded and events.is_file()))):
             return
     else:
         return
@@ -727,15 +814,13 @@ def handle(event, ev, root):
                 del state["work_call"]
                 before = call.get("before")
                 after = ready_fingerprints(database)
-                result = ev.get("toolResult")
                 armed = set(state.pop("work_armed", [])) & set(after or [])
-                if (after is not None and isinstance(before, dict) and isinstance(result, dict)
-                        and result.get("resultType") == "success"):
+                if after is not None and isinstance(before, dict) and succeeded:
                     armed.update(set(after) - set(before))
                     prior_goals, current_goals = set(before.values()), set(after.values())
                     if not prior_goals and current_goals:
                         state.pop("work_origin", None)
-                        ref = opening_request(database.with_name("events.jsonl"))
+                        ref = opening_request(events)
                         if ref:
                             state["work_origin"] = ref
                     if prior_goals - current_goals:
@@ -750,23 +835,31 @@ def handle(event, ev, root):
             armed = state.pop("work_armed", None)
             if not state.pop("work_call", None) and not armed:
                 return
-            if (armed and ev.get("stopReason") == "end_turn" and
-                    ev.get("stop_hook_active", ev.get("stopHookActive")) is False and
-                    set(armed).intersection(ready_fingerprints(database) or [])):
+            # Default stop behavior is silent; opt in with AGENT_OS_STOP_CHECK=1 only when explicitly desired.
+            if (os.environ.get("AGENT_OS_STOP_CHECK") == "1" and armed
+                    and ev.get("stopReason") == "end_turn"
+                    and ev.get("stop_hook_active", ev.get("stopHookActive")) is False
+                    and set(armed).intersection(ready_fingerprints(database) or [])
+                    and not native_rollover(events)):
                 note = RECHECK
         elif event == "user-prompt":
             orig_state = json.dumps(state, sort_keys=True)
+            recovering = state.get("native_turn", False)
             state.pop("work_call", None)
             state.pop("work_armed", None)
             had_flag = flag.is_file()
-            note = prompt_notice(state, events, summary_count(workspace), read_state(flag) if had_flag else None)
+            note = prompt_notice(state, events, summary_count(workspace), read_state(flag) if had_flag else None,
+                                 prompt=ev.get("prompt"))
             # Surface the open commitment, but never carry stop permission across user input.
             if os.environ.get("AGENT_OS_ROLE") != "builder":
                 active = ready_fingerprints(database)
                 ref = state.get("work_origin") if active else None
-                if not ref and ev.get("prompt") and ev["prompt"] != RECHECK:
-                    ref = opening_request(events, during_turn=True)
-                if active or ref:
+                turn = None
+                if (not ref or recovering) and ev.get("prompt") and ev["prompt"] != RECHECK:
+                    turn = opening_request(events, during_turn=True, recovery_state=state if recovering else None)
+                    if not recovering and not ref:
+                        ref = turn
+                if active or turn:
                     steering = with_request(STEERING, ref, sid)
                     note = f"{steering}\n{note}" if note else steering
             if json.dumps(state, sort_keys=True) == orig_state:
@@ -787,13 +880,19 @@ def handle(event, ev, root):
                                    "Pause before another local patch: verify the factual premise against primary evidence, check whole-system "
                                    "invariants, defend the current design with evidence if already sound, or hand the build/test loop to #2 deep-builder.")
             note = "\n".join(notices)
-        else:
+        elif verifier:
             prev = _as_int(state.get("verifier_passes")) or 0
             n = state["verifier_passes"] = prev + 1
             if n >= 3:
                 note = (f"[agent-os convergence check] Completed {n} clean-verifier runs in this session. For the same deliverable and "
                         "acceptance criteria, Pass 2 closes named defects and unresolved disagreement escalates to the human. "
                         "Confirm this is a distinct deliverable or explicit scope change rather than a ping-pong loop.")
+        if event == "post-tool" and succeeded and not flag.is_file():
+            budget = milestone_notice(state, events)
+            if budget:
+                note = f"{note}\n{budget}" if note else budget
+            elif not work_call and not files and not verifier:
+                return
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(state), encoding="utf-8")
         tmp.replace(path)
