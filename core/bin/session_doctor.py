@@ -596,8 +596,11 @@ def _detect_host():
     return "terminal"
 
 
+ALLOWED_EXTENSION_FIELDS = frozenset({"$schema", "schemaVersion", "version", "initialization", "tools", "canvases", "commands"})
+
+
 def _discover_extensions(roots, home):
-    """Discover extension manifests with executable extension.mjs (configured on disk, not confirmed loaded)."""
+    """Discover extension manifests with executable extension.mjs and validate top-level schema keys."""
     found, seen = [], set()
     candidates = [(home / "extensions", "user")] + [(r / ".github" / "extensions", "project") for r in roots]
     for base, scope in candidates:
@@ -614,10 +617,13 @@ def _discover_extensions(roots, home):
                 data = json.loads(manifest.read_text(encoding="utf-8-sig"))
                 if not isinstance(data, dict):
                     continue
+                unknown_keys = sorted(k for k in data.keys() if k not in ALLOWED_EXTENSION_FIELDS)
                 canvases = [c.get("id") for c in (data.get("canvases") or []) if isinstance(c, dict) and c.get("id")]
                 tools = [t.get("name") for t in (data.get("tools") or []) if isinstance(t, dict) and t.get("name")]
-                found.append({"name": data.get("name") or manifest.parent.name, "scope": scope,
-                              "status": "discovered", "path": str(manifest.parent),
+                found.append({"name": manifest.parent.name, "scope": scope,
+                              "status": "invalid_manifest" if unknown_keys else "discovered",
+                              "unknown_fields": unknown_keys,
+                              "path": str(manifest.parent),
                               "canvases": canvases, "tools": tools})
             except (OSError, ValueError):
                 continue
@@ -720,6 +726,9 @@ def quick_ground(home, roots, *, repo=None, agent_os_home=None):
 
     # Advisories (high signal, domain-neutral)
     advisories = list(health["findings"]) + issues
+    for ext in extensions:
+        if ext.get("unknown_fields"):
+            advisories.append(f"Invalid extension.json for {ext['scope']}:{ext['name']} (unknown field(s): {', '.join(ext['unknown_fields'])}).")
     active_other = [f"{oh['file']}:{oh['count']}" for oh in other_hooks if oh["count"] > 0]
     if active_other:
         advisories.append(f"Additional hook manifest(s) configured: {', '.join(active_other)}.")

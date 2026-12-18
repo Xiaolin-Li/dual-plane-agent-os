@@ -1947,16 +1947,23 @@ class TestSessionDoctor(unittest.TestCase):
             (cp / "hooks/other.json").write_text(json.dumps({
                 "version": 1, "hooks": {"Stop": [], "PreToolUse": [{"type": "command", "bash": "echo hi"}]}
             }))
-            # Executable extension is discovered; manifest without extension.mjs is ignored.
+            # Executable extension is discovered; manifest without extension.mjs is ignored; invalid top-level keys are flagged.
             ext = ws / ".github/extensions/demo-ext"
             ext.mkdir(parents=True)
             (ext / "extension.json").write_text(json.dumps({
-                "name": "demo-ext", "canvases": [{"id": "demo-canvas"}], "tools": [{"name": "demo_tool"}],
+                "schemaVersion": 1, "initialization": "module",
+                "canvases": [{"id": "demo-canvas"}], "tools": [{"name": "demo_tool"}],
             }))
             (ext / "extension.mjs").write_text("export default {};\n")
+            bad_ext = ws / ".github/extensions/bad-ext"
+            bad_ext.mkdir(parents=True)
+            (bad_ext / "extension.json").write_text(json.dumps({
+                "schemaVersion": 1, "name": "bad-ext", "tools": [{"name": "x"}],
+            }))
+            (bad_ext / "extension.mjs").write_text("export default {};\n")
             dead_ext = ws / ".github/extensions/broken"
             dead_ext.mkdir(parents=True)
-            (dead_ext / "extension.json").write_text(json.dumps({"name": "broken", "canvases": [{"id": "ghost"}]}))
+            (dead_ext / "extension.json").write_text(json.dumps({"schemaVersion": 1, "canvases": [{"id": "ghost"}]}))
             # Build a minimal repo with one non-payload file inside core/ and one CRLF-only vs one drifted file.
             for rel in session_doctor.CORE_PAYLOAD_FILES:
                 src = fake_repo / "core" / rel
@@ -1978,6 +1985,7 @@ class TestSessionDoctor(unittest.TestCase):
             self.assertEqual(data["parity"][0]["drifted"], [])
             self.assertEqual(data["parity"][0]["missing_live"], [])
             self.assertTrue(any("remove manually from user-owned agent-os.json" in a for a in data["advisories"]))
+            self.assertTrue(any("Invalid extension.json for project:bad-ext" in a for a in data["advisories"]))
             # Enclosing git repo works even from a deep subdirectory like core/hooks.
             self.assertEqual(session_doctor._git_summary(REPO_ROOT / "core/hooks")["name"], REPO_ROOT.name)
             text = session_doctor.format_quick_ground(data)
