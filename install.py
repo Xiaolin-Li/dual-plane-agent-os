@@ -37,6 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     system = platform.system().lower()
     env = dict(os.environ)
     env["AGENT_OS_PYTHON"] = sys.executable
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     if args.pack and system != "linux":
         parser.error("--pack vm-ops requires Linux")
 
@@ -88,7 +89,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.skip_tests:
         t_rc = subprocess.run(
-            [sys.executable, "-m", "unittest", "discover", "-s", str(repo / "tests"), "-v"],
+            [sys.executable, "-B", "-m", "unittest", "discover", "-s", str(repo / "tests"), "-v"],
+            env=env,
             check=False,
         ).returncode
         if t_rc != 0:

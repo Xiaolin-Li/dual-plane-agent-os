@@ -115,49 +115,14 @@ function agent-os-preset {
   }
 }
 
+function agent-os {
+  $py = _agent_os_python
+  $script = Join-Path $env:USERPROFILE '.agent-os\core\bin\agent_os.py'
+  & $py -B $script @args
+}
+
 function agent-os-doctor {
   $py = _agent_os_python
   $script = Join-Path $env:USERPROFILE '.agent-os\core\bin\session_doctor.py'
   & $py -B $script @args
-}
-
-# Unified Mission & Deliverable Cockpit (scans current directory by default)
-function cockpit {
-  $out = Join-Path $env:USERPROFILE '.agent-os\cockpit.html'
-  $script = Join-Path $env:USERPROFILE '.agent-os\core\bin\cockpit.py'
-  if (-not (Test-Path -LiteralPath $script -PathType Leaf)) {
-    Write-Output "Cockpit is optional. Re-run install with --with-optional (-WithOptional on Windows) to enable it."
-    $global:LASTEXITCODE = 1
-    return
-  }
-  $py = _agent_os_python
-  if ($args.Count -gt 0) {
-    & $py -B $script --html $out @args
-  } else {
-    & $py -B $script --roots (Get-Location).Path --html $out
-  }
-  if ($LASTEXITCODE -eq 0 -and (Test-Path $out)) {
-    Write-Output "Cockpit ready: file:///$($out -replace '\\','/')"
-  }
-}
-
-# Create an isolated git worktree under ~/wt (outside current workspace root)
-function wt-new {
-  param(
-    [Parameter(Mandatory)][string]$RepoPath,
-    [Parameter(Mandatory)][string]$Branch,
-    [string]$Name,
-    [string]$BaseRef = 'origin/main'
-  )
-  $repoName = Split-Path -Leaf (Resolve-Path $RepoPath)
-  $slug = if ($Name) { $Name } else { ($Branch -replace '[^a-zA-Z0-9._-]', '-') }
-  $wtRoot = Join-Path $env:USERPROFILE 'wt'
-  $target = Join-Path $wtRoot ("$repoName-$slug")
-  New-Item -ItemType Directory -Force -Path $wtRoot | Out-Null
-  git -C $RepoPath fetch origin --quiet
-  git -C $RepoPath worktree add -b $Branch $target $BaseRef
-  if ($LASTEXITCODE -eq 0) {
-    Set-Location $target
-    Write-Output "Ready in clean worktree: $target"
-  }
 }

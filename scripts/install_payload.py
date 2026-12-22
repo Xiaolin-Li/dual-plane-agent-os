@@ -19,12 +19,33 @@ ROOT_DOCS = ("AGENTS.md", "copilot-instructions-snippet.md")
 CORE_FILES = (
     "verifiers/check_artifact.py", "verifiers/verify_html.py", "verifiers/verify_pr_scope.py",
     "verifiers/watch_delta.py", "contracts/artifact-schemas.json", "bin/set_models.py",
-    "bin/sync_instructions.py", "bin/session_doctor.py", "bin/decision_view.py", "hooks/guardrails.py",
-    "launchers/launchers.sh", "launchers/launchers.ps1",
+    "bin/sync_instructions.py", "bin/session_doctor.py", "bin/decision_view.py",
+    "bin/witness.py", "bin/probe.py", "bin/dream.py", "bin/knowledge.py", "bin/agent_os.py",
+    "hooks/guardrails.py", "launchers/launchers.sh", "launchers/launchers.ps1",
     "models.default.json", "models.gemini-forward.json", *ROOT_DOCS,
 )
 VM_FILES = ("README.md", "vm_preflight.sh", "run_background.sh")
 # Exact SHA-256 digests of the release blobs and their CRLF checkouts.
+RETIRED_OPTIONAL = {
+    "bin/cockpit.py": {
+        "674186be71f6d28443325dce6e95479122e7eb9f62e36439cb4cf63458684f44",
+        "7016cca86ce3ee39044503670184bfa90a8191e1b502dbd9d59184f8c53c78c6",
+    },
+    "hooks/continuation_gate.py": {
+        "e20e2f00657cfd0d228a685e1cb55ff730576ecad277c369871000af519ee54d",
+        "f8ad25a9e78439ce87597004c7c989b771140a331bedeff65a3379cab5b32055",
+    },
+    "hooks/hooks.example.json": {
+        "20da8a2f6cb42e912fb05e84deaaf29a6dc76f3ccb0d529e90daa4670aa55cf1",
+        "bc76274da0ebd8586a0dc27c2e4051b2fd15b0331a12b1fb197cf5985ab70ba3",
+    },
+    "extensions/dual-plane-mission/extension.mjs": {
+        "454d47ce27356642de793d2445cb46d09ba02718e4ef15dcbeac12ab5fde1ad3",
+        "6a50ca23768ff4387878ad35e5602bbd70b4681c2f69333d79fd18dafc5a4410",
+        "d1baae580340ae27a107676c38b49093a1b0d9aefe93894f09a5b36f267d98ac",
+        "fa4bb72e907a627eff42605bcf1582b62c91bfb2bfee0b9f1fc32763d13f811f",
+    },
+}
 RETIRED = {
     "core/models.split-eng.json": {
         "583deb1aa79512bb08f3f7885b4746baa18f3e9fdc1906c9516d9bbea278cfae",
@@ -129,10 +150,13 @@ def install(args):
         copies.extend((ROOT / pack / name, app / pack / name) for name in VM_FILES)
 
     extension = cp / "extensions/dual-plane-mission/extension.mjs"
-    optional = {name: app / "core" / name for name in (
-        "bin/cockpit.py", "bin/spawn_worker.py",
-        "hooks/continuation_gate.py", "hooks/hooks.example.json")}
-    optional["workflows/dual-plane-mission/extension.mjs"] = extension
+    retired_optional = [
+        (app / "core/bin/cockpit.py", RETIRED_OPTIONAL["bin/cockpit.py"]),
+        (app / "core/hooks/continuation_gate.py", RETIRED_OPTIONAL["hooks/continuation_gate.py"]),
+        (app / "core/hooks/hooks.example.json", RETIRED_OPTIONAL["hooks/hooks.example.json"]),
+        (extension, RETIRED_OPTIONAL["extensions/dual-plane-mission/extension.mjs"]),
+    ]
+    optional = {"bin/spawn_worker.py": app / "core/bin/spawn_worker.py"}
     if not args.prune_optional:
         for rel, target in optional.items():
             if (args.with_optional or target.is_file()
@@ -156,14 +180,25 @@ def install(args):
         copy(src, target)
     register_hooks(app, cp, args)
     print(f"  [ok] Core -> {app / 'core'}; agents and skill -> {cp}")
+    # Auto-retire only exact shipped v3 optional files unless --prune-optional is explicitly requested.
+    for target, known_hashes in retired_optional:
+        if not target.is_file() or target.is_symlink():
+            continue
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        if args.prune_optional or digest in known_hashes:
+            target.unlink()
+            label = "pruned" if args.prune_optional else "retired v3"
+            print(f"  [{label}] {target}")
+        else:
+            print(f"  [kept edited legacy] {target}")
+    if extension.parent.is_dir() and not any(extension.parent.iterdir()):
+        extension.parent.rmdir()
+        print(f"  [retired v3] {extension.parent}")
     if args.prune_optional:
         for target in optional.values():
             if target.is_file():
                 target.unlink()
                 print(f"  [pruned] {target}")
-    if args.prune_optional and extension.parent.is_dir() and not any(extension.parent.iterdir()):
-        extension.parent.rmdir()
-        print(f"  [pruned] {extension.parent}")
 
 
 if __name__ == "__main__":

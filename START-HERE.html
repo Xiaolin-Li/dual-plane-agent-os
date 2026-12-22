@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Dual-Plane Agent OS · v3.2.0 — Operator handbook</title>
+<title>Dual-Plane Agent OS · v4.0.0 — Operator handbook</title>
 <style>
   :root {
     --bg: #FAF9F6;
@@ -128,7 +128,7 @@
 <body>
 <div class="wrap">
   <div class="topbar">
-    <div class="brand">Dual-Plane Agent OS · v3.2.0</div>
+    <div class="brand">Dual-Plane Agent OS · v4.0.0</div>
     <nav class="topnav" aria-label="Handbook navigation">
       <a href="#install">Install</a>
       <a href="#architecture">See a decision</a>
@@ -226,7 +226,7 @@ if [ -n "$changes" ]; then
 else
   git -C "$repo" pull --ff-only &amp;&amp; python3 "$repo/install.py" --adopt-legacy
 fi</code></pre>
-        <p>Pass <code>--with-optional</code> for the workflow, cockpit, spawner and continuation hook; <code>--pack vm-ops</code> on Linux for the pack and spawner only; or <code>--prune-optional</code> to remove optional files. Ordinary upgrades refresh only already-installed optional files.</p>
+        <p>Pass <code>--pack vm-ops</code> on Linux for the VM pack and spawner; or <code>--prune-optional</code> to remove optional tools. Upgrading to v4 automatically retires obsolete v3 optional files (<code>cockpit</code>, <code>continuation_gate</code>, <code>dual-plane-mission</code>).</p>
       </div>
 
       <div class="tab-panel" id="i-win">
@@ -297,19 +297,24 @@ fi</code></pre>
             <td><code>decision_view.py --example</code> separates an <code>owner_question</code> from work the agent can do. Record the chosen option as the observation’s <code>revision</code>. Each direct dependent selects an option with <code>on_choice</code>. Include versioned ancestors in <code>inputs</code> and bind advice with <code>recommend_for</code>. Use <code>recommend_when</code> for scoped advice. Rebuild with <code>decision_view.py INPUT --html OUTPUT</code>.</td>
           </tr>
           <tr>
-            <td><strong>Optional resumable pipeline</strong></td>
-            <td>Ask the Principal to run <code>dual-plane-mission</code> via <code>/workflows</code>, or pass a JSON file <code>{"goal":"Verify the release","workDir":"."}</code> with <code>copilot workflow run dual-plane-mission --args '@args.json'</code>.</td>
-            <td><code>Scout → Frame → Build and draft → Verify → Present</code>. The reviewer checks the work and answer together. A pass or repair request must match the pair and the current attempt. Resume can reuse the build but reruns review, which may cost credits. The approved text is delivered without another rewrite.</td>
+            <td><strong>Independent outcome witness</strong></td>
+            <td>Run <code>agent-os witness --case case.json --obs probe.json</code>.</td>
+            <td>Computes completion deterministically from bound probe observations and artifacts (<code>verified</code>, <code>open</code>, <code>failed</code>, <code>stale</code>, <code>conflict</code>, <code>needs_owner</code>, <code>paused</code>). Blocks self-declared completion when checks are missing or target revisions change.</td>
+          </tr>
+          <tr>
+            <td><strong>Boundary probes &amp; Bitter-Lesson ablation</strong></td>
+            <td>Run <code>agent-os probe run --manifest probes.json</code> and <code>agent-os ablate --baseline a.json --candidate b.json</code>.</td>
+            <td>Executes repository-owned probes with negative controls and compares optional scaffolds against the native host on matched unseen cases so obsolete prompts and hooks can be pruned.</td>
+          </tr>
+          <tr>
+            <td><strong>Portable sandboxed dreaming &amp; recall</strong></td>
+            <td>Run <code>agent-os dream packet|validate|inbox</code> and <code>agent-os recall|promote</code>.</td>
+            <td>Consolidates explicitly selected notes, git history, and witnesses into candidate-only cards (<code>What changed · Verified · Needs</code>) without mutating canonical memory; stays silent when clean.</td>
           </tr>
           <tr>
             <td><strong>Optional detached worktree/VM job</strong></td>
             <td>Write <code>.work/brief.json</code> and call <code>python3 ~/.agent-os/core/bin/spawn_worker.py --brief .work/brief.json</code>.</td>
             <td>Auto-detects <code>copilot</code>, <code>claude</code>, or <code>codex</code>, strips parent session lock env vars, runs headless, and validates <code>.work/receipt.json</code> on exit.</td>
-          </tr>
-          <tr>
-            <td><strong>Optional multi-project board</strong></td>
-            <td>Run <code>python3 ~/.agent-os/core/bin/cockpit.py --roots ~/projects --html ~/.agent-os/cockpit.html</code>.</td>
-            <td>Scans <code>.work/</code> contracts, <code>SPINE.md</code>, recent HTML deliverables, watchdogs, and 7-day model routing telemetry into one light-theme page.</td>
           </tr>
         </tbody>
       </table>
@@ -337,9 +342,9 @@ fi</code></pre>
             <td>The hook prompts a check of what success looks like when the goal opens and what the user can use when it changes or closes. New input retires the previous trigger. An open step recorded or updated in this request can prompt one extra turn at normal exit, which may cost credits. Work never registered or mistakenly closed can still be missed.</td>
           </tr>
           <tr>
-            <td><strong>Repeatable multi-stage build &amp; verify</strong></td>
-            <td>Optional Dynamic Workflow (<code>dual-plane-mission</code>)</td>
-            <td>Pass 1 audits the raw artifacts. Pass 2 is final closure of named defects and new High regressions only; unresolved disagreements go to the human.</td>
+            <td><strong>Independent outcome verification</strong></td>
+            <td><code>agent-os witness</code> + <code>agent-os probe</code></td>
+            <td>Replaces fixed multi-stage workflow ceremony with computed evidence states and negative controls; supports native host subagents and workflows without lock-in.</td>
           </tr>
           <tr>
             <td><strong>Waiting on external state (CI, PRs, deploys)</strong></td>
@@ -347,9 +352,9 @@ fi</code></pre>
             <td>The probe compares command output without a model. Arrange and verify a separate wakeup if work must resume after a change.</td>
           </tr>
           <tr>
-            <td><strong>Strict test-driven sprint backstop</strong></td>
-            <td>Opt-in <code>optional/hooks/continuation_gate.py</code> (<code>agentStop</code> / <code>Stop</code> hook + <code>.work/mission-gate.json</code>)</td>
-            <td>Blocks premature exit only while required checks fail and workspace state advances; auto-halts on zero state delta or <code>.work/NEED_HUMAN.md</code>.</td>
+            <td><strong>Overnight consolidation (Dreaming)</strong></td>
+            <td><code>agent-os dream</code> (tool-free candidate inbox)</td>
+            <td>Audits tool-free execution traces, requires packet-backed citations, surfaces coverage gaps, and prints nothing on clean mornings.</td>
           </tr>
         </tbody>
       </table>
@@ -398,8 +403,11 @@ python3 ~/.agent-os/core/verifiers/check_artifact.py delta .work/receipt_r1.json
 # 4. Zero-token event-gated delta probe (exit 0 = changed, exit 2 = unchanged)
 python3 ~/.agent-os/core/verifiers/watch_delta.py --cmd "git ls-remote origin main" --state /tmp/state.json
 
-# 5. Optional: generate a Mission &amp; Deliverable Cockpit across your workspace roots
-python3 ~/.agent-os/core/bin/cockpit.py --roots ~/projects --html ~/.agent-os/cockpit.html</code></pre>
+# 5. Unified v4 CLI: witness, probe/ablate, sandboxed dream, plain-text recall/promote
+agent-os witness --case case.json --obs probe.json
+agent-os probe run --manifest probes.json
+agent-os dream inbox --run dream-run.json
+agent-os recall "legacy reader" --root ./docs</code></pre>
   </section>
 
   <section id="trial">

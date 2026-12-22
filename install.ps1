@@ -115,8 +115,8 @@ if (-not $SkipProfile -and $TargetHome -eq $env:USERPROFILE) {
       continue
     }
     Add-Content -Path $prof -Value $block -Encoding UTF8
-    Write-Output "  [ok] Wired launchers (chief, eng, agent-os-preset, agent-os-doctor, cockpit, wt-new) -> $prof"
+    Write-Output "  [ok] Wired launchers (chief, eng, agent-os, agent-os-preset, agent-os-doctor) -> $prof"
   }
 }
 
-Write-Output "Install complete! Open a new terminal and type: chief, eng, or agent-os-preset."
+Write-Output "Install complete! Open a new terminal and type: chief, eng, or agent-os."

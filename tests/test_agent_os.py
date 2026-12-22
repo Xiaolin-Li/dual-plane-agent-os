@@ -29,16 +29,12 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 VERIFIERS = REPO_ROOT / "core" / "verifiers"
 BIN_DIR = REPO_ROOT / "core" / "bin"
 OPTIONAL = REPO_ROOT / "optional"
-WORKFLOW = OPTIONAL / "workflows/dual-plane-mission/extension.mjs"
 LEGACY = REPO_ROOT / "tests/fixtures/v2.2"
 sys.path.insert(0, str(VERIFIERS))
 sys.path.insert(0, str(BIN_DIR))
-sys.path.insert(0, str(OPTIONAL / "hooks"))
 sys.path.insert(0, str(OPTIONAL / "bin"))
 
 import check_artifact  # noqa: E402
-import cockpit  # noqa: E402
-import continuation_gate  # noqa: E402
 import session_doctor  # noqa: E402
 import guardrails  # noqa: E402
 import set_models  # noqa: E402
@@ -2307,10 +2303,6 @@ class TestArtifactContract(unittest.TestCase):
             errs3 = "\n".join(check_artifact.validate_artifact("verdict", bad_verdict))
             self.assertIn("high-severity defects", errs3)
 
-            wf_src = WORKFLOW.read_text(encoding="utf-8")
-            self.assertIn('type: "array"', wf_src)
-            self.assertIn('required: ["severity", "location", "issue", "fix"]', wf_src)
-
 
 class TestVerifyPrScope(unittest.TestCase):
     def test_leaks_are_deduplicated_only_at_the_same_diff_location(self):
@@ -2414,15 +2406,6 @@ class TestSpawnWorkerAndWorkflow(unittest.TestCase):
             # Writing a fresh valid receipt succeeds.
             self.assertEqual(run([write, str(receipt), json.dumps(valid)]), (0, ""))
 
-    def test_documented_workflow_example_supplies_required_args(self) -> None:
-        guide = (REPO_ROOT / "START-HERE.html").read_text(encoding="utf-8")
-        example, = re.findall(r"<code>(copilot workflow run dual-plane-mission[^<]*)</code>", guide)
-        self.assertIn("--args '@args.json'", unescape(example))
-        payload_match, = re.findall(r'<code>(\{"goal":[^<]*\})</code>', guide)
-        payload = json.loads(unescape(payload_match))
-        self.assertTrue(payload["goal"])
-        self.assertEqual(payload["workDir"], ".")
-
     def test_direct_checkout_worker_dry_run(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = pathlib.Path(td)
@@ -2467,338 +2450,6 @@ class TestSpawnWorkerAndWorkflow(unittest.TestCase):
         self.assertEqual(cmd_cx[:2], ["codex", "exec"])
         self.assertIn("--model", cmd_cx)
 
-    def test_workflow_stub_execution_convergence_and_routing(self) -> None:
-        node = shutil.which("node")
-        if not node:
-            self.skipTest("node not installed")
-        wf = WORKFLOW
-        with tempfile.TemporaryDirectory() as td:
-            home = pathlib.Path(td)
-            cp = home / ".copilot"
-            cp.mkdir()
-            # Deliberately separate Principal settings from the editorial routing.
-            settings = json.loads((REPO_ROOT / "core/models.default.json").read_text())
-            settings["subagents"]["agents"]["editorial-designer"]["model"] = "design-only"
-            (cp / "settings.json").write_text(json.dumps(settings))
-            evaluator = home / ".agent-os/core/verifiers/check_artifact.py"
-            evaluator.parent.mkdir(parents=True)
-            shutil.copyfile(VERIFIERS / evaluator.name, evaluator)
-            shutil.copyfile(REPO_ROOT / "core/models.default.json", evaluator.parents[1] / "models.default.json")
-            harness_mjs = home / "run_stub.mjs"
-            loader_mjs = home / "sdk_stub.mjs"
-            loader_mjs.write_text(
-                """export function defineWorkflow(cfg) { return cfg; }
-export async function joinSession({ workflows }) {
-  globalThis.__CAPTURED_WORKFLOWS = workflows;
-  return {};
-}
-""",
-                encoding="utf-8",
-            )
-            expected = 'from "@github/copilot-sdk/extension";'
-            wf_src = wf.read_text(encoding="utf-8")
-            self.assertEqual(wf_src.count(expected), 1)
-            wf_src = wf_src.replace(expected, f'from "{loader_mjs.as_uri()}";')
-            wf_copy = home / "wf_under_test.mjs"
-            wf_copy.write_text(wf_src, encoding="utf-8")
-            harness_mjs.write_text(
-                f"""import "{wf_copy.as_uri()}";
-import {{ writeFileSync }} from "node:fs";
-import {{ createHash }} from "node:crypto";
-const wf = globalThis.__CAPTURED_WORKFLOWS[0];
-const output = new URL("./parser.py", import.meta.url);
-writeFileSync(output, "tested");
-const calls = [];
-const steps = [];
-const journal = new Map();
-let interrupted = false;
-const ctx = {{
-  runId: "test-mission",
-  args: {{ goal: "Fix parser edge case", workDir: process.env.HOME, maxRounds: 5, ...JSON.parse(process.argv[2] || "{{}}") }},
-  phase(name) {{
-    if (name === "Present" && ctx.args.interrupt && !interrupted) {{
-      interrupted = true;
-      throw Error("test interruption");
-    }}
-  }},
-  log() {{}},
-  async pause() {{}},
-  async step(key, fn) {{
-    steps.push(key);
-    if (!journal.has(key)) journal.set(key, JSON.stringify(await fn()));
-    return JSON.parse(journal.get(key));
-  }},
-  async agent(prompt, opts) {{
-    calls.push({{ prompt, opts }});
-    if (opts.label === "scout:recon") return "Found parser.py:12";
-    if (opts.label === "frame:brief") return {{summary: ctx.args.scope || "Fix null handling in parser.py",
-      acceptance_checks: ["test"], required_files: ctx.args.advice ? [] : ["parser.py"]}};
-    if (opts.label.startsWith("build:")) {{
-      const content = opts.label === "build:r2" ? "repaired" : "tested";
-      writeFileSync(output, content);
-      return {{
-      summary: "Edited parser.py", status: ctx.args.blocked ? "blocked" : "completed",
-      state_fingerprint: "v1", deliverables: ["parser.py"],
-      verified_facts: ["The oldest reader drops a field."], open_unknowns: ["Other readers were not checked."],
-      file_hashes: ctx.args.advice ? [] : [{{ path: "parser.py", sha256: createHash("sha256").update(content).digest("hex") }}],
-      checks_executed: [{{command: ctx.args.missing ? "other" : "test", exit_code: ctx.args.fail ? 1 : 0}}]
-      }};
-    }}
-    if (opts.label.startsWith("draft:")) {{
-      if (ctx.args.overwrite) writeFileSync(output, "changed by presenter");
-      if (ctx.args.noReport) return null;
-      if (ctx.args.reverse && opts.label === "draft:r1") return "Retire the old format.";
-      return ctx.args.answer || "Keep both formats.";
-    }}
-    const snapshot = prompt.match(/reviewed_snapshot: ([0-9a-f]{{64}})/)?.[1];
-    if (readerChanged) return {{status:"ESCALATE", summary:"Reader evidence changed", reviewed_snapshot:snapshot}};
-    const revision = {{reviewed_snapshot: ctx.args.wrongReview ? "old" : snapshot, checks_run:["read-back"],
-      state_fingerprint:ctx.args.oldRevision ? "v0" : "v1"}};
-    if (ctx.args.reverse && prompt.includes('Draft: "Retire the old format."')) return {{
-      ...revision, status:"REVISE", summary:"Wrong reader action",
-      defects:[{{severity:"high",location:"answer",issue:"Old reader breaks",fix:"Keep both formats"}}]
-    }};
-    if (ctx.args.pass) return {{
-      status: "PASS", summary: "check", checks_run: ["test"], state_fingerprint: ctx.args.stale ? "v0" : "v1",
-      reviewed_snapshot: ctx.args.priorSnapshot || snapshot,
-      defects: ctx.args.defect ? [{{severity:"high",location:"file",issue:"wrong",fix:"fix"}}] : []
-    }};
-    if (opts.label === "verify:r1") {{
-      return {{
-        ...revision, status: "REVISE",
-        summary: "Missing empty-input test",
-        defects: [{{ severity: "high", location: "parser.py:12", issue: "No empty test", fix: "Add test_empty" }}],
-      }};
-    }}
-    if (opts.label === "verify:r2") {{
-      return {{
-        ...revision, status: "REVISE",
-        summary: "Still missing test_empty",
-        defects: [{{ severity: "high", location: "parser.py:12", issue: "Still missing", fix: "Add test_empty" }}],
-      }};
-    }}
-    throw Error("Unexpected agent call: " + opts.label);
-  }},
-}};
-let readerChanged = false;
-const cache = new Map(), agent = ctx.agent;
-ctx.agent = async (prompt, opts) => {{
-  const key = JSON.stringify([prompt, opts]);
-  if (!cache.has(key)) cache.set(key, await agent(prompt, opts));
-  return cache.get(key);
-}};
-let result;
-try {{
-  result = await wf.run(ctx);
-}} catch (error) {{
-  if (!interrupted || error.message !== "test interruption") throw error;
-  result = {{ status: "interrupted" }};
-}}
-readerChanged = !!ctx.args.resume;
-if (ctx.args.replaceAfterRepair) writeFileSync(output, "superseded");
-const resumed = ctx.args.resume || interrupted ? await wf.run(ctx) : null;
-console.log(JSON.stringify({{ steps, calls, result, resumed }}));
-""",
-                encoding="utf-8",
-            )
-            env = dict(os.environ, HOME=td, USERPROFILE=td, COPILOT_HOME=str(cp), AGENT_OS_PYTHON=sys.executable)
-            env.pop("AGENT_OS_PRINCIPAL_MODEL", None)
-            proc = subprocess.run([node, str(harness_mjs)], env=env, capture_output=True, text=True, check=False)
-            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            out = json.loads(proc.stdout)
-            self.assertIn("resolve-routing-v3", out["steps"])
-            # Bounded convergence caps maxRounds=5 at 2 passes and escalates when unresolved
-            verify_calls = [c for c in out["calls"] if c["opts"]["label"].startswith("verify:")]
-            self.assertEqual(len(verify_calls), 2)
-            self.assertEqual(out["result"]["status"], "ESCALATE")
-            self.assertTrue(out["result"]["unresolvedAfterMaxRounds"])
-            # Dynamic routing reads the role settings without borrowing the designer's effort.
-            build_call = [c for c in out["calls"] if c["opts"]["label"] == "build:r1"][0]
-            scout_call = [c for c in out["calls"] if c["opts"]["label"] == "scout:recon"][0]
-            self.assertEqual(build_call["opts"]["model"], "gpt-6.2-astra")
-            self.assertEqual(scout_call["opts"]["model"], "gpt-6.2-sol")
-            frame = next(c["opts"] for c in out["calls"] if c["opts"]["label"] == "frame:brief")
-            self.assertEqual((frame["model"], frame["reasoningEffort"]), ("gpt-6.3-astra", "xhigh"))
-            # Author-blind Pass 1 + targeted Pass 2 receiving Pass-1 defects
-            self.assertNotIn("gpt-6.2-astra", verify_calls[0]["prompt"])
-            self.assertNotIn("deep-builder", verify_calls[0]["prompt"])
-            self.assertIn("Targeted Closure", verify_calls[1]["prompt"])
-            self.assertIn("Add test_empty", verify_calls[1]["prompt"])
-
-            def routing(**args):
-                result = subprocess.check_output([node, harness_mjs, json.dumps(args)], env=env)
-                return json.loads(result)["result"]["routing"]
-
-            for flag in ("blocked", "missing", "fail", "stale", "defect", "clean"):
-                payload = json.dumps({"pass": True, flag: True})
-                run = json.loads(subprocess.check_output([node, harness_mjs, payload], env=env))["result"]
-                self.assertEqual(run["status"], "PASS" if flag == "clean" else "ESCALATE", (flag, run))
-            self.assertEqual(run["evidence"]["checked_files"], ["parser.py"])
-            self.assertEqual(run["report"], "Keep both formats.")
-            for advice in (True, False):
-                payload = json.dumps({"pass": True, "resume": True, "advice": advice})
-                attempt = json.loads(subprocess.check_output([node, harness_mjs, payload], env=env))
-                self.assertEqual((attempt["result"]["status"], attempt["resumed"]["status"]), ("PASS", "ESCALATE"))
-                labels = [c["opts"]["label"] for c in attempt["calls"]]
-                self.assertEqual((labels.count("build:r1"), labels.count("verify:r1")), (1, 2))
-                self.assertNotIn("Keep both formats.", attempt["resumed"]["report"])
-            for changed in ("none", "resume", "replaceAfterRepair"):
-                payload = json.dumps({"pass": True, "reverse": True, "interrupt": True, changed: True})
-                attempt = json.loads(subprocess.check_output([node, harness_mjs, payload], env=env))
-                self.assertEqual(attempt["result"]["status"], "interrupted")
-                resumed = attempt["resumed"]
-                self.assertEqual(resumed["status"], "PASS" if changed == "none" else "ESCALATE")
-                labels = [c["opts"]["label"] for c in attempt["calls"]]
-                self.assertEqual([labels.count(k) for k in ("build:r1", "verify:r1", "build:r2", "verify:r2")],
-                                 [1, 1, 1, 2])
-                if changed == "none":
-                    self.assertEqual((resumed["rounds"], resumed["report"]), (2, "Keep both formats."))
-            for flag in ("wrongReview", "oldRevision"):
-                rejected = json.loads(subprocess.check_output([node, harness_mjs, json.dumps({flag: True})], env=env))
-                self.assertEqual(rejected["result"]["status"], "ESCALATE")
-                self.assertNotIn("build:r2", [c["opts"]["label"] for c in rejected["calls"]])
-            for flag, phase in (("overwrite", "Verify"), ("noReport", "Build")):
-                payload = json.dumps({"pass": True, flag: True})
-                result = json.loads(subprocess.check_output([node, harness_mjs, payload], env=env))["result"]
-                self.assertEqual((result["phase"], result["status"]), (phase, "ESCALATE"))
-            previous = run["evidence"]["reviewed_snapshot"]
-            for change in ({"answer": "Retire the old format."}, {"scope": "A different brief"}):
-                payload = json.dumps({"pass": True, "priorSnapshot": previous, **change})
-                stale = json.loads(subprocess.check_output([node, harness_mjs, payload], env=env))["result"]
-                self.assertEqual((stale["phase"], stale["status"]), ("Verify", "ESCALATE"))
-                self.assertNotIn("report", stale)
-            for rounds in (1, 2):
-                payload = json.dumps({"pass": True, "reverse": True, "maxRounds": rounds})
-                replay = json.loads(subprocess.check_output([node, harness_mjs, payload], env=env))
-                result = replay["result"]
-                self.assertEqual(result["status"], "ESCALATE" if rounds == 1 else "PASS")
-                self.assertNotIn("Retire the old format.", result["report"])
-                last = replay["calls"][-1]
-                self.assertEqual(last["opts"]["label"], f"verify:r{rounds}")
-                self.assertIn("Other readers were not checked.", last["prompt"])
-                if rounds == 2:
-                    self.assertEqual(result["report"], "Keep both formats.")
-                    self.assertIn(json.dumps(result["report"]), last["prompt"])
-            changed = json.dumps({"pass": True, "scope": "Exercise the oldest reader"})
-            other = json.loads(subprocess.check_output([node, harness_mjs, changed], env=env))["result"]
-            for key in ("brief_sha256", "receipt_sha256"):
-                self.assertNotEqual(run["evidence"][key], other["evidence"][key])
-            (cp / "settings.json").unlink()
-            fallback = routing()
-            self.assertEqual([fallback[k] for k in ("builderModel", "builderEffort", "scoutModel", "scoutEffort")],
-                             ["gpt-6.2-astra", "xhigh", "gpt-6.2-sol", "high"])
-            preset = home / ".agent-os/core/models.default.json"
-            preset.parent.mkdir(parents=True, exist_ok=True)
-            preset.write_text('{"principalModel":"from-preset","effortLevel":"medium"}')
-            self.assertEqual((routing()["principalModel"], routing()["principalEffort"]), ("from-preset", "medium"))
-            env["AGENT_OS_PRINCIPAL_MODEL"] = "from-env"
-            (cp / "settings.json").write_text('{"effortLevel":"high"}')
-            self.assertEqual((routing()["principalModel"], routing()["principalEffort"]), ("from-env", "high"))
-            override = routing(principalModel="from-args", principalEffort="low")
-            self.assertEqual((override["principalModel"], override["principalEffort"]), ("from-args", "low"))
-
-    def test_clean_child_env_strips_parent_session_vars(self) -> None:
-        cleaned = spawn_worker.clean_child_env(
-            {
-                "PATH": "/usr/bin",
-                "COPILOT_AGENT_SESSION_ID": "parent-456",
-                "COPILOT_CUSTOM_INSTRUCTIONS_DIRS": "/tmp/a",
-                "CLAUDECODE": "1",
-                "HOME": "/home/user",
-            }
-        )
-        self.assertIn("PATH", cleaned)
-        self.assertIn("HOME", cleaned)
-        self.assertNotIn("COPILOT_AGENT_SESSION_ID", cleaned)
-        self.assertNotIn("COPILOT_CUSTOM_INSTRUCTIONS_DIRS", cleaned)
-        self.assertNotIn("CLAUDECODE", cleaned)
-
-    def test_workflow_js_syntax(self) -> None:
-        node = shutil.which("node")
-        if not node:
-            self.skipTest("node not installed")
-        wf = WORKFLOW
-        proc = subprocess.run([node, "--check", str(wf)], capture_output=True, text=True, check=False)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-
-
-class TestCockpitAndContinuationGate(unittest.TestCase):
-    def test_cockpit_sessions_db_home_and_override(self) -> None:
-        explicit = pathlib.Path("chosen.db")
-        for home, flags, expected in (
-            ("", [], pathlib.Path.home() / ".copilot/session-store.db"),
-            ("~/alternate", [], pathlib.Path.home() / "alternate/session-store.db"),
-            ("~/alternate", ["--sessions-db", str(explicit)], explicit),
-        ):
-            with mock.patch.dict(os.environ, {"COPILOT_HOME": home}), \
-                 mock.patch.object(cockpit, "scan_workspace", return_value={}) as scan, redirect_stdout(StringIO()):
-                self.assertEqual(cockpit.main(["--json", *flags]), 0)
-                self.assertEqual(scan.call_args.kwargs["sessions_db"], expected)
-
-    def test_cockpit_scans_and_renders_valid_html(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            proj = root / "demo-project"
-            work = proj / ".work"
-            work.mkdir(parents=True)
-            (work / "brief.json").write_text(
-                json.dumps({"mission_id": "demo-1", "outcome": "Ship API", "work_dir": str(proj), "acceptance_checks": ["pytest"]}),
-                encoding="utf-8",
-            )
-            (work / "verdict.json").write_text(
-                json.dumps({"mission_id": "demo-1", "round": 1, "status": "PASS", "checks_run": ["pytest"], "defects": []}),
-                encoding="utf-8",
-            )
-            (proj / "SPINE.md").write_text("# Demo Spine\nLatest truth.\n", encoding="utf-8")
-            (proj / "guide.html").write_text("<!doctype html><html><head><title>Guide</title></head><body>ok</body></html>", encoding="utf-8")
-
-            data = cockpit.scan_workspace([root], sessions_db=None)
-            self.assertEqual(len(data["missions"]), 1)
-            self.assertEqual(len(data["spines"]), 1)
-            self.assertEqual(len(data["deliverables"]), 1)
-
-            out_html = root / "cockpit.html"
-            out_html.write_text(cockpit.render_html_cockpit(data), encoding="utf-8")
-            check = verify_html.verify_html(out_html)
-            self.assertTrue(check["passed"], check["errors"])
-
-    def test_continuation_gate_blocks_until_pass_and_halts_on_zero_delta(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            proj = pathlib.Path(td)
-            work = proj / ".work"
-            work.mkdir()
-            flag = proj / "done.flag"
-            gate = work / "mission-gate.json"
-            check_cmd = f'{sys.executable} -c "import pathlib, sys; sys.exit(0 if pathlib.Path(r\'{flag}\').exists() else 1)"'
-            gate.write_text(
-                json.dumps({"enabled": True, "max_continues": 4, "continue_count": 0, "required_checks": [check_cmd]}),
-                encoding="utf-8",
-            )
-            d1 = continuation_gate.evaluate_stop_gate(proj)
-            self.assertIsNotNone(d1)
-            self.assertEqual(d1["decision"], "block")
-
-            d2 = continuation_gate.evaluate_stop_gate(proj)
-            self.assertIsNone(d2)
-            state2 = json.loads(gate.read_text(encoding="utf-8"))
-            self.assertEqual(state2.get("halted_reason"), "zero_state_delta")
-
-            gate.write_text(
-                json.dumps({"enabled": True, "max_continues": 4, "continue_count": 0, "required_checks": [check_cmd]}),
-                encoding="utf-8",
-            )
-            flag.write_text("ok", encoding="utf-8")
-            d3 = continuation_gate.evaluate_stop_gate(proj)
-            self.assertIsNone(d3)
-            state3 = json.loads(gate.read_text(encoding="utf-8"))
-            self.assertTrue(state3.get("completed"))
-
-            gate.write_text(
-                json.dumps({"enabled": True, "max_continues": 4, "continue_count": 0, "required_checks": ["exit 1"]}),
-                encoding="utf-8",
-            )
-            (work / "NEED_HUMAN.md").write_text("Need API token", encoding="utf-8")
-            self.assertIsNone(continuation_gate.evaluate_stop_gate(proj))
 
 
 class TestPresetsAndInstructionSync(unittest.TestCase):
@@ -3178,7 +2829,7 @@ sys.exit(1 if action == os.environ['SCENARIO'] else 0)
                      *core.glob("agents/*.md"), *core.glob("skills/*/*.md")]:
             text = path.read_text(encoding="utf-8").casefold()
             self.assertFalse(any(term in text for term in private_terms), path)
-        for path in ("AGENTS.md", "agents/editorial-designer.agent.md"):
+        for path in ("agents/editorial-designer.agent.md",):
             text = (core / path).read_text(encoding="utf-8").lower()
             for term in ("clean-context", "reader", "intended action", "required facts",
                          "authorized commitments", "reader-action filter", "never invent commitments"):
@@ -3206,25 +2857,19 @@ sys.exit(1 if action == os.environ['SCENARIO'] else 0)
         snippet = (REPO_ROOT / "core/copilot-instructions-snippet.md").read_text(encoding="utf-8")
         self.assertIn("~/.agent-os/core/AGENTS.md", snippet)
         self.assertNotIn("Pass 2", snippet)
-        for path in ("core/AGENTS.md",):
-            contract = (REPO_ROOT / path).read_text(encoding="utf-8")
-            self.assertEqual(contract.count("Pass 2"), 1)
-            for wording in ("Pass 1 audits material defects; Pass 2 is final closure of named defects and new High "
-                            "regressions only; escalate unresolved disagreements to the human.",
-                            "Checkpoint verified Principal milestones in `SPINE.md`; reserve `.work/receipt.json` strictly for `#2` builder receipts.",
-                            "5-second handoff",
-                            "chief -i 'Read <abs-path>", "session_artifacts", "one question, one stop condition"):
-                self.assertIn(wording, contract, path)
+        contract = (REPO_ROOT / "core/AGENTS.md").read_text(encoding="utf-8")
+        for wording in ("Judgment", "Evidence", "agent-os witness", "agent-os probe",
+                        "agent-os dream", "agent-os ablate", "session_artifacts"):
+            self.assertIn(wording, contract)
         scout = (REPO_ROOT / "core/agents/source-scout.agent.md").read_text(encoding="utf-8")
         self.assertIn("counterexample", scout)
-        for path in ("README.md", "START-HERE.html"):
-            doc = (REPO_ROOT / path).read_text(encoding="utf-8")
-            self.assertIn("defers unused MCP tool schemas on responses-surface models (substantially lowering "
-                          "Turn-0 tool-definition tokens), while chat-surface models cleanly fall back without losing tools", doc)
-            self.assertNotIn("80%", doc)
+        guide = (REPO_ROOT / "START-HERE.html").read_text(encoding="utf-8")
+        self.assertIn("defers unused MCP tool schemas on responses-surface models (substantially lowering "
+                      "Turn-0 tool-definition tokens), while chat-surface models cleanly fall back without losing tools", guide)
+        self.assertNotIn("80%", guide)
 
     def test_clear_requires_a_fresh_session_instruction(self):
-        for name in ("README.md", "START-HERE.html", "core/AGENTS.md"):
+        for name in ("README.md", "START-HERE.html"):
             with self.subTest(name=name):
                 doc = (REPO_ROOT / name).read_text(encoding="utf-8").replace("`", "")
                 doc = re.sub(r"</?code>", "", doc)
@@ -3232,8 +2877,6 @@ sys.exit(1 if action == os.environ['SCENARIO'] else 0)
                 self.assertTrue(mentions)
                 for mention in mentions:
                     self.assertIn("ask the fresh session to read the handoff path", mention)
-                if name in ("README.md", "START-HERE.html"):
-                    self.assertIn("main-agent totals for tool starts and dispatch attempts", doc)
 
     def native_install(self, home, *flags, redirect=None, models=None, shell=None):
         # Never use the caller's profile, settings or shell startup files.
@@ -3257,11 +2900,7 @@ sys.exit(1 if action == os.environ['SCENARIO'] else 0)
     @staticmethod
     def addons(home, cp):
         core = home / ".agent-os/core"
-        return {
-            cp / "extensions/dual-plane-mission/extension.mjs": OPTIONAL / "workflows/dual-plane-mission/extension.mjs",
-            **{core / name: OPTIONAL / name for name in (
-                "bin/cockpit.py", "bin/spawn_worker.py", "hooks/continuation_gate.py", "hooks/hooks.example.json")},
-        }
+        return {core / "bin/spawn_worker.py": OPTIONAL / "bin/spawn_worker.py"}
 
     def test_hook_registration_round_trip_and_exact_ownership(self):
         with tempfile.TemporaryDirectory() as td:
@@ -3358,9 +2997,9 @@ sys.exit(1 if action == os.environ['SCENARIO'] else 0)
             home = root / "dest"
             app = home / ".agent-os"
             cp = home / "redirect"
-            cockpit_path = app / "core/bin/cockpit.py"
-            cockpit_path.parent.mkdir(parents=True)
-            cockpit_path.write_bytes(b"old optional")
+            worker_path = app / "core/bin/spawn_worker.py"
+            worker_path.parent.mkdir(parents=True)
+            worker_path.write_bytes(b"old optional")
             shutil.copyfile(LEGACY / "default.json", app / "models.default.json")
 
             def tree():
@@ -3381,7 +3020,7 @@ sys.exit(1 if action == os.environ['SCENARIO'] else 0)
             reject(["--prune-optional"], all_core)
             shutil.copytree(REPO_ROOT / "core", root / "core")
             reject(["--with-optional"], [root / p.relative_to(REPO_ROOT) for p in self.addons(home, cp).values()])
-            reject([], [root / "optional/bin/cockpit.py"])  # ordinary refresh of an installed add-on
+            reject([], [root / "optional/bin/spawn_worker.py"])  # ordinary refresh of an installed add-on
 
     @unittest.skipUnless(os.name == "nt", "Windows installer hosts")
     def test_apostrophe_in_installed_profile_on_both_powershell_hosts(self):
@@ -3496,11 +3135,10 @@ function Join-Path($Path, $ChildPath) {
             self.assertFalse(mirror.exists() or retired.exists())
             self.assertEqual(settings.read_bytes(), original)
             self.assertEqual(list(cp.glob("settings.json.bak.*")), [])
-            for target, src in addons.items():
-                if target in existing:
-                    self.assertEqual(target.read_bytes(), src.read_bytes())
-                else:
-                    self.assertFalse(target.exists(), target)
+            for target in existing:
+                self.assertTrue(target.exists(), f"User-edited legacy file should be preserved on ordinary upgrade: {target}")
+            for target in addons:
+                self.assertFalse(target.exists(), target)
             new = instructions.read_text(encoding="utf-8")
             self.assertTrue(new.startswith("user prefix\n") and new.endswith("\nuser suffix\n"))
             self.assertIn(sync_instructions.START_MARKER, new)
@@ -3520,6 +3158,7 @@ function Join-Path($Path, $ChildPath) {
             for path, src in ((mirror, "default.json"), (retired, "split-eng.json")):
                 path.write_bytes((LEGACY / src).read_bytes() + b" ")
             extra = existing[0].parent / "user-file"
+            extra.parent.mkdir(parents=True, exist_ok=True)
             extra.touch()
             self.native_install(home, "--prune-optional")
             self.assertTrue(extra.exists())
@@ -3584,14 +3223,14 @@ bash "$1" --skip-profile --no-hooks
 test ! -e "$COPILOT_HOME/hooks/agent-os.json"
 export COPILOT_HOME="$PWD/empty"
 _agent_os_run_cli() { echo "$*"; }
-eng; agent-os-preset list; cockpit"""
+eng; agent-os-preset list; agent-os --help"""
             proc = subprocess.run([bash, "-c", script, "_", (REPO_ROOT / "install.sh").as_posix()],
                                   env=env, cwd=home, capture_output=True, text=True)
-            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("--model gpt-6.2-astra --reasoning-effort xhigh --context long_context", proc.stdout, proc.stderr)
             self.assertIn("balanced (default)", proc.stdout)
             self.assertIn('"preCompact": true', proc.stdout)
-            self.assertIn("Cockpit is optional.", proc.stderr)
+            self.assertIn("witness", proc.stdout)
 
     def test_native_bash_rejects_bad_pack_before_writes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -3870,12 +3509,12 @@ AGENT_OS_HOME='runtime with spaces' bash "$1/packs/vm-ops/run_background.sh" --t
 
             for shell in filter(None, [shutil.which("pwsh"), shutil.which("powershell")]):
                 with self.subTest(shell=shell):
-                    lines = capture(shell, "chief; eng; cockpit; \"cockpit exit: $LASTEXITCODE\"; agent-os-preset list").splitlines()
+                    lines = capture(shell, "chief; eng; agent-os-preset list; agent-os --help").splitlines()
                     self.assertEqual(json.loads(lines[0])[:6], ["--model", "gpt-6.3-astra", "--reasoning-effort", "xhigh", "--context", "long_context"])
                     self.assertEqual(json.loads(lines[1])[:6], ["--model", "gpt-6.2-astra", "--reasoning-effort", "xhigh", "--context", "long_context"])
-                    self.assertIn("Cockpit is optional.", lines[2])
-                    self.assertEqual(lines[3], "cockpit exit: 1")
-                    self.assertIn("balanced (default)", "\n".join(lines[4:]))
+                    joined = "\n".join(lines[2:])
+                    self.assertIn("balanced (default)", joined)
+                    self.assertIn("witness", joined)
                     report = json.loads(capture(shell, "agent-os-doctor --json --roots $env:USERPROFILE"))
                     self.assertEqual(report["settings"]["findings"], [])
                     self.assertEqual(report["sessions"], [])

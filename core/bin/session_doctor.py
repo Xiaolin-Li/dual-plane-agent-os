@@ -534,8 +534,9 @@ def scan_session(path, tool_search):
 CORE_PAYLOAD_FILES = (
     "verifiers/check_artifact.py", "verifiers/verify_html.py", "verifiers/verify_pr_scope.py",
     "verifiers/watch_delta.py", "contracts/artifact-schemas.json", "bin/set_models.py",
-    "bin/sync_instructions.py", "bin/session_doctor.py", "bin/decision_view.py", "hooks/guardrails.py",
-    "launchers/launchers.sh", "launchers/launchers.ps1",
+    "bin/sync_instructions.py", "bin/session_doctor.py", "bin/decision_view.py",
+    "bin/witness.py", "bin/probe.py", "bin/dream.py", "bin/knowledge.py", "bin/agent_os.py",
+    "hooks/guardrails.py", "launchers/launchers.sh", "launchers/launchers.ps1",
     "models.default.json", "models.gemini-forward.json", "AGENTS.md", "copilot-instructions-snippet.md",
 )
 

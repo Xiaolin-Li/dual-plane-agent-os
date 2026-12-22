@@ -111,7 +111,7 @@ if [ "$SKIP_PROFILE" -eq 0 ]; then
         printf '[ -f "$HOME/.agent-os/core/launchers/launchers.sh" ] && source "$HOME/.agent-os/core/launchers/launchers.sh"\n'
         printf "%s\n" "$END_MARKER"
       } >> "$rc"
-      echo "  [ok] Wired launchers (chief, eng, agent-os-preset, agent-os-doctor, cockpit, wt-new) -> $rc"
+      echo "  [ok] Wired launchers (chief, eng, agent-os, agent-os-preset, agent-os-doctor) -> $rc"
     else
       echo "  [ok] Launchers already wired -> $rc"
     fi
@@ -126,4 +126,4 @@ if [ "$(uname -s)" = Linux ] && [ -f "$AGENT_OS_HOME/packs/vm-ops/run_background
   fi
 fi
 
-echo "Install complete! Open a new shell (or source ~/.bashrc) and type: chief, eng, or agent-os-preset."
+echo "Install complete! Open a new shell (or source ~/.bashrc) and type: chief, eng, or agent-os."

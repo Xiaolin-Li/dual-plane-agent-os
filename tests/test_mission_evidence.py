@@ -15,7 +15,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "optional/bin"))
 sys.path.insert(0, str(ROOT / "core/verifiers"))
 import check_artifact
-import cockpit
 import spawn_worker
 import verify_pr_scope
 
@@ -167,48 +166,6 @@ class TestMissionEvidence(unittest.TestCase):
         self.write("receipt", {**receipt, "brief_sha256": "bad digest"})
         self.status("malformed")
 
-    def test_successive_cockpit_reads_never_carry_over_an_old_task_or_round(self):
-        def scan():
-            with mock.patch.object(Path, "home", return_value=self.root):
-                row, = cockpit.scan_workspace([self.root])["missions"]
-            return row
-        self.write("brief", self.brief)
-        self.write("receipt", self.receipt)
-        self.write("verdict", self.verdict)
-        self.assertEqual(scan()["verdict"], "PASS")
-        self.write("brief", {**self.brief, "mission_id": "second", "outcome": "Other task"})
-        row = scan()
-        self.assertEqual((row["mission_id"], row["state"], row["builder_status"], row["deliverables"], row["verdict"]),
-                         ("second", "stale", "pending", [], "unverified"))
-        self.write("receipt", {**self.receipt, "mission_id": "second", "deliverables": ["second.txt"], "round": 2})
-        self.write("verdict", {**self.verdict, "mission_id": "second"})
-        row = scan()
-        self.assertEqual((row["round"], row["deliverables"], row["state"], row["verdict"]),
-                         (2, ["second.txt"], "stale", "unverified"))
-        (self.work / "brief.json").write_bytes(b"null")
-        self.assertEqual((scan()["state"], scan()["deliverables"]), ("malformed", []))
-
-    def test_cockpit_discloses_both_legacy_and_partial_bindings(self):
-        brief_hash = self.write("brief", self.brief)
-        for receipt_bound, review_bound, expected, warning in (
-            (False, False, "declared_only", "Legacy: declared fields only"),
-            (True, False, "partially_bound", "Partial binding"),
-            (False, True, "partially_bound", "Partial binding"),
-            (True, True, "content_bound", None),
-        ):
-            receipt = {**self.receipt, **({"brief_sha256": brief_hash} if receipt_bound else {})}
-            receipt_hash = self.write("receipt", receipt)
-            self.write("verdict", {**self.verdict, **({"receipt_sha256": receipt_hash} if review_bound else {})})
-            self.assertEqual(self.status("verified", True)["binding"], expected)
-            with mock.patch.object(Path, "home", return_value=self.root):
-                rendered = cockpit.render_html_cockpit(cockpit.scan_workspace([self.root]))
-            if warning:
-                self.assertIn(warning, rendered)
-                self.assertNotIn("pill-ok'>PASS", rendered)
-            else:
-                self.assertNotIn("pill-ok'>PASS", rendered)
-                self.assertIn("Records only", rendered)
-
     def test_review_follows_the_actual_files_even_when_all_record_bytes_stay_fixed(self):
         report = self.root / "first.txt"
         report.write_bytes(b"tested version")
@@ -221,19 +178,11 @@ class TestMissionEvidence(unittest.TestCase):
         self.write("verdict", self.verdict)
         self.status("incomplete")
         self.write("verdict", {**self.verdict, "receipt_sha256": receipt_hash})
-
-        def render():
-            with mock.patch.object(Path, "home", return_value=self.root):
-                return cockpit.render_html_cockpit(cockpit.scan_workspace([self.root]))
-
         self.assertEqual(self.status("verified", True)["checked_files"], [report.name])
-        self.assertIn("pill-ok'>PASS", render())
         report.write_bytes(b"edited version")
         self.assertIn(report.name, str(self.status("stale")["reasons"]))
-        self.assertNotIn("pill-ok'>PASS", render())
         report.unlink()
         self.assertIsNone(self.status("missing")["builder_status"])
-        self.assertIn("Required file missing", render())
 
     def test_file_proof_cannot_redirect_the_scan_or_omit_an_output(self):
         for bad in (None, ["../other"], [r"..\other"], ["C:other"], ["/abs"], ["one", "one"], [{}]):

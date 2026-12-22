@@ -73,43 +73,10 @@ agent-os-preset() {
   fi
 }
 
+agent-os() {
+  "$(_agent_os_python)" -B "$HOME/.agent-os/core/bin/agent_os.py" "$@"
+}
+
 agent-os-doctor() {
   "$(_agent_os_python)" -B "$HOME/.agent-os/core/bin/session_doctor.py" "$@"
-}
-
-# Unified Mission & Deliverable Cockpit (scans current directory by default)
-cockpit() {
-  local py out script
-  out="$HOME/.agent-os/cockpit.html"
-  script="$HOME/.agent-os/core/bin/cockpit.py"
-  if [ ! -f "$script" ]; then
-    echo "Cockpit is optional. Re-run install with --with-optional (-WithOptional on Windows) to enable it." >&2
-    return 1
-  fi
-  py="$(_agent_os_python)"
-  if [ "$#" -gt 0 ]; then
-    "$py" -B "$script" --html "$out" "$@" || return $?
-  else
-    "$py" -B "$script" --roots "$PWD" --html "$out" || return $?
-  fi
-  echo "Cockpit ready: file://$out"
-}
-
-# Create an isolated git worktree under ~/wt (outside workspace root)
-wt-new() {
-  local repo_path="${1:-}"
-  local branch="${2:-}"
-  local name="${3:-}"
-  local base_ref="${4:-origin/main}"
-  if [ -z "$repo_path" ] || [ -z "$branch" ]; then
-    echo "Usage: wt-new <repo-path> <branch> [name] [base-ref]" >&2
-    return 2
-  fi
-  local repo_name slug target
-  repo_name="$(basename "$(cd "$repo_path" && pwd)")"
-  slug="${name:-$(printf '%s' "$branch" | tr -cs 'A-Za-z0-9._-' '-')}"
-  mkdir -p "$HOME/wt"
-  target="$HOME/wt/${repo_name}-${slug}"
-  git -C "$repo_path" fetch origin --quiet
-  git -C "$repo_path" worktree add -b "$branch" "$target" "$base_ref" && cd "$target" && echo "Ready in clean worktree: $target"
 }
