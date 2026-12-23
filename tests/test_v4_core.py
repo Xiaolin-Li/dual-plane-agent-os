@@ -168,6 +168,105 @@ class TestWitnessV4(unittest.TestCase):
         self.assertEqual(res_opt["state"], "open")
         self.assertFalse(res_opt["verified"])
 
+    def test_provenance_admissible_modes_scope_expiry_and_portable_return(self) -> None:
+        now = witness.instant("2026-12-22T07:00:00Z")
+        # Bare self-supplied 2021 met without source/finding/expiry cannot verify.
+        bare_case = {"version": 1, "outcome": "Prove live", "target": "t1", "checks": [{"id": "c1", "probe": "p1"}]}
+        r_bare = witness.evaluate_witness(
+            bare_case,
+            observations=[{"probe": "p1", "target": "t1", "result": "met", "observed_at": "2021-01-01T00:00:00Z"}],
+            now=now,
+        )
+        self.assertFalse(r_bare["verified"])
+        self.assertEqual(r_bare["state"], "stale")
+
+        # Offline synthetic regression cannot satisfy a live_observation criterion; exact expiry equality expires.
+        live_case = {
+            "version": 1, "outcome": "Live check", "target": "t1",
+            "checks": [{
+                "id": "live1", "probe": "p1",
+                "admissible_modes": ["live_observation"],
+                "claim_scope": "runtime_telemetry",
+            }],
+        }
+        r_off = witness.evaluate_witness(live_case, observations=[{
+            "probe": "p1", "target": "t1", "result": "met", "mode": "synthetic_regression",
+            "claim_scope": "runtime_telemetry", "source": "fixture", "finding": "ok",
+            "observed_at": "2026-12-22T06:00:00Z", "valid_until": "2026-12-22T08:00:00Z",
+        }], now=now)
+        self.assertFalse(r_off["verified"])
+
+        r_scope = witness.evaluate_witness(live_case, observations=[{
+            "probe": "p1", "target": "t1", "result": "met", "mode": "live_observation",
+            "claim_scope": "pr_lifecycle", "source": "ci-pr", "finding": "ok",
+            "observed_at": "2026-12-22T06:00:00Z", "valid_until": "2026-12-22T08:00:00Z",
+        }], now=now)
+        self.assertFalse(r_scope["verified"])
+
+        r_eq_exp = witness.evaluate_witness(live_case, observations=[{
+            "probe": "p1", "target": "t1", "result": "met", "mode": "live_observation",
+            "claim_scope": "runtime_telemetry", "source": "telemetry-api", "finding": "ok",
+            "observed_at": "2026-12-22T06:00:00Z", "valid_until": "2026-12-22T07:00:00Z",
+        }], now=now)
+        self.assertFalse(r_eq_exp["verified"])
+
+        # Conflicting check_id vs probe is rejected as unknown.
+        r_id = witness.evaluate_witness(live_case, observations=[{
+            "check_id": "live1", "probe": "other-probe", "target": "t1", "result": "met",
+            "mode": "live_observation", "claim_scope": "runtime_telemetry",
+            "source": "telemetry-api", "finding": "ok", "observed_at": "2026-12-22T06:00:00Z",
+            "valid_until": "2026-12-22T08:00:00Z",
+        }], now=now)
+        self.assertEqual(r_id["state"], "unknown")
+
+        # Malformed admissible_modes ([] or scalar) and conflicting mode/execution_mode fail closed.
+        for bad_am in ([], "live_observation", ["bogus_mode"]):
+            bad_case = {"version": 1, "outcome": "Bad policy", "target": "t1",
+                        "checks": [{"id": "c1", "probe": "p1", "admissible_modes": bad_am}]}
+            rb = witness.evaluate_witness(bad_case, observations=[{
+                "probe": "p1", "target": "t1", "result": "met", "mode": "synthetic_regression",
+                "source": "fixture", "finding": "ok", "observed_at": "2026-12-22T06:00:00Z",
+            }], now=now)
+            self.assertFalse(rb["verified"])
+            self.assertEqual(rb["state"], "unknown")
+
+        r_mconf = witness.evaluate_witness(live_case, observations=[{
+            "probe": "p1", "target": "t1", "result": "met",
+            "mode": "synthetic_regression", "execution_mode": "live_observation",
+            "claim_scope": "runtime_telemetry", "source": "telemetry-api", "finding": "ok",
+            "observed_at": "2026-12-22T06:00:00Z", "valid_until": "2026-12-22T08:00:00Z",
+        }], now=now)
+        self.assertFalse(r_mconf["verified"])
+        self.assertEqual(r_mconf["state"], "unknown")
+
+        # Portable Hold/Return invalidates cached verification when a tracked input file mutates externally.
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            inp = ws / "config.json"
+            inp.write_text('{"v": 1}\n', encoding="utf-8")
+            fps = witness.snapshot_inputs(["config.json"], base_dir=ws)
+            ret_case = {
+                "version": 1, "outcome": "Survive interruption", "target": "repo-v1",
+                "checks": [
+                    {"id": "cfg", "probe": "p-cfg", "input_fingerprints": fps},
+                    {"id": "next-step", "probe": "p-next"},
+                ],
+            }
+            ret_case["origin"] = {"ref": "r1", "digest": witness.origin_digest(ret_case)}
+            obs = [{"probe": "p-cfg", "target": "repo-v1", "result": "met", "source": "test",
+                    "finding": "cfg ok", "observed_at": "2026-12-22T06:00:00Z"}]
+            r_before = witness.evaluate_return(ret_case, observations=obs, now=now, base_dir=ws)
+            self.assertEqual(r_before["return"]["survived"], ["cfg"])
+            self.assertEqual(r_before["return"]["remaining"], ["next-step"])
+            self.assertFalse(r_before["return"]["attention"]["needed"])
+
+            # External mutation invalidates cfg and triggers conclusion_reversed.
+            inp.write_text('{"v": 2}\n', encoding="utf-8")
+            r_after = witness.evaluate_return(ret_case, observations=obs, now=now, base_dir=ws)
+            self.assertEqual(r_after["return"]["recheck"], ["cfg"])
+            self.assertTrue(r_after["return"]["attention"]["needed"])
+            self.assertIn("conclusion_reversed", r_after["return"]["attention"]["triggers"])
+
 
 class TestProbeAndAblateV4(unittest.TestCase):
     def test_trusted_probe_manifest_and_escape_block(self) -> None:

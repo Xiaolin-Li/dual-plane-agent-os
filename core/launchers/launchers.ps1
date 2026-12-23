@@ -75,7 +75,9 @@ function _agent_os_launch_args {
       $values[$i]
     }
   }
-  '--yolo'
+  if ($env:AGENT_OS_NO_YOLO -notin @('1', 'true', 'TRUE', 'yes', 'YES')) {
+    '--yolo'
+  }
   $UserArgs
 }
 

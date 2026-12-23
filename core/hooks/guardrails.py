@@ -746,6 +746,63 @@ def ready_fingerprints(database):
         return None
 
 
+def portable_return_notice(ev, state):
+    """Read-only Return check for optional <cwd>/.dualplane/outcome.json (0ms no-op when absent)."""
+    cwd_raw = ev.get("cwd")
+    if not isinstance(cwd_raw, str) or not cwd_raw.strip():
+        return None
+    cwd = Path(cwd_raw)
+    outcome_path = cwd / ".dualplane" / "outcome.json"
+    if not outcome_path.is_file():
+        return None
+    try:
+        case = json.loads(outcome_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(case, dict) or not str(case.get("outcome") or "").strip():
+            return None
+        bin_dir = Path(__file__).resolve().parent.parent / "bin"
+        if str(bin_dir) not in sys.path:
+            sys.path.insert(0, str(bin_dir))
+        import witness  # noqa: E402
+        obs_path = cwd / ".dualplane" / "observations.json"
+        obs = witness._load_obs_files([obs_path]) if obs_path.is_file() else []
+        rep = witness.evaluate_return(case, observations=obs, base_dir=cwd)
+    except Exception:
+        return None
+    if rep.get("verified") or rep.get("state") in ("paused", "superseded"):
+        state.pop("outcome_return_digest", None)
+        return None
+    rv = rep.get("return") or {}
+    recheck = rv.get("recheck") or []
+    remaining = rv.get("remaining") or []
+    failed = rv.get("failed") or []
+    needs_owner = rv.get("needs_owner") or []
+    if not (recheck or remaining or failed or needs_owner or rep.get("origin_drift")):
+        return None
+    sig = hashlib.sha256(json.dumps({
+        "outcome": rep.get("outcome"), "state": rep.get("state"),
+        "recheck": recheck, "remaining": remaining, "failed": failed,
+        "needs_owner": needs_owner, "drift": bool(rep.get("origin_drift")),
+    }, sort_keys=True).encode()).hexdigest()[:16]
+    if state.get("outcome_return_digest") == sig:
+        return None
+    state["outcome_return_digest"] = sig
+    parts = []
+    if recheck:
+        parts.append(f"recheck={','.join(recheck)} (input changed/stale)")
+    if failed:
+        parts.append(f"failed={','.join(failed)}")
+    if needs_owner:
+        parts.append(f"needs_owner={','.join(needs_owner)}")
+    if remaining:
+        parts.append(f"remaining={','.join(remaining)}")
+    if rep.get("origin_drift"):
+        parts.append("origin_drift=true")
+    return (
+        f"[Return] Active outcome ({rep['outcome'][:90]}): {'; '.join(parts)}. "
+        "Reconcile disk changes and continue authorized work; do not treat prior cached checks as valid."
+    )
+
+
 def handle(event, ev, root):
     name = str(ev.get("toolName") or ev.get("tool_name") or "").lower()
     args = tool_args(ev.get("toolArgs", ev.get("tool_input")))
@@ -775,7 +832,9 @@ def handle(event, ev, root):
             return
     elif event in ("pre-compact", "user-prompt"):
         workspace = cp / "session-state" / sid / "workspace.yaml"
-        if event == "user-prompt" and not any(p.is_file() for p in (workspace, flag, events, path)):
+        cwd_raw = ev.get("cwd")
+        has_outcome = isinstance(cwd_raw, str) and bool(cwd_raw.strip()) and (Path(cwd_raw) / ".dualplane" / "outcome.json").is_file()
+        if event == "user-prompt" and not has_outcome and not any(p.is_file() for p in (workspace, flag, events, path)):
             return
     elif event == "post-tool":
         if os.environ.get("AGENT_OS_ROLE") == "builder":
@@ -852,6 +911,9 @@ def handle(event, ev, root):
                                  prompt=ev.get("prompt"))
             # Surface the open commitment, but never carry stop permission across user input.
             if os.environ.get("AGENT_OS_ROLE") != "builder":
+                ret_note = portable_return_notice(ev, state)
+                if ret_note:
+                    note = f"{ret_note}\n{note}" if note else ret_note
                 active = ready_fingerprints(database)
                 ref = state.get("work_origin") if active else None
                 turn = None

@@ -31,11 +31,21 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
 
+def packet_content_digest(evidence_index: dict[str, dict[str, Any]]) -> str:
+    """Canonical digest over evidence content only (timestamps excluded)."""
+    canonical = sorted(
+        (eid, str((item or {}).get("sha256") or ""))
+        for eid, item in (evidence_index or {}).items()
+    )
+    return _sha256_text(json.dumps(canonical, separators=(",", ":"), ensure_ascii=False))[:16]
+
+
 def build_packet(
     *,
     notes: list[Path] | None = None,
     repos: list[Path] | None = None,
     witnesses: list[Path] | None = None,
+    previous_packet: dict[str, Any] | None = None,
     max_chars_per_item: int = 3000,
 ) -> dict[str, Any]:
     """Collect bounded, explicitly opted-in local sources into an immutable evidence packet."""
@@ -46,20 +56,20 @@ def build_packet(
         ok, missing = 0, 0
         for p in notes:
             if p.is_file():
-                text = p.read_text(encoding="utf-8-sig", errors="replace")[:max_chars_per_item]
+                full_text = p.read_text(encoding="utf-8-sig", errors="replace")
                 eid = f"note:{_slug(p.stem, 'doc')}-{_sha256_text(str(p.resolve()))[:6]}"
                 evidence_index[eid] = {
                     "id": eid, "source": "note", "path": str(p),
-                    "sha256": _sha256_text(text)[:16], "excerpt": text,
+                    "sha256": _sha256_text(full_text)[:16], "excerpt": full_text[:max_chars_per_item],
                 }
                 ok += 1
             elif p.is_dir():
                 for md in sorted(p.glob("*.md"))[:20]:
-                    text = md.read_text(encoding="utf-8-sig", errors="replace")[:max_chars_per_item]
+                    full_text = md.read_text(encoding="utf-8-sig", errors="replace")
                     eid = f"note:{_slug(md.stem, 'doc')}-{_sha256_text(str(md.resolve()))[:6]}"
                     evidence_index[eid] = {
                         "id": eid, "source": "note", "path": str(md),
-                        "sha256": _sha256_text(text)[:16], "excerpt": text,
+                        "sha256": _sha256_text(full_text)[:16], "excerpt": full_text[:max_chars_per_item],
                     }
                     ok += 1
             else:
@@ -80,17 +90,33 @@ def build_packet(
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
             )
             st = subprocess.run(
-                ["git", "-C", str(r), "status", "--short"],
+                ["git", "-C", str(r), "status", "--short", "-uall"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+            )
+            diff_p = subprocess.run(
+                ["git", "-C", str(r), "diff", "HEAD"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
             )
             if proc.returncode != 0:
                 bad += 1
                 continue
+            untracked_digests: list[str] = []
+            for ln in st.stdout.splitlines():
+                if ln.startswith("?? "):
+                    rel = ln[3:].strip().strip('"')
+                    up = r / rel
+                    if up.is_file():
+                        try:
+                            uh = hashlib.sha256(up.read_bytes()).hexdigest()[:16]
+                        except OSError:
+                            uh = "unreadable"
+                        untracked_digests.append(f"{rel}:{uh}")
+            full_state = f"LOG:\n{proc.stdout}\nSTATUS:\n{st.stdout}\nDIFF:\n{diff_p.stdout}\nUNTRACKED:\n{sorted(untracked_digests)}"
             summary = f"LOG:\n{proc.stdout.strip()}\nSTATUS:\n{st.stdout.strip()}".strip()[:max_chars_per_item]
             eid = f"git:{_slug(r.name, 'repo')}"
             evidence_index[eid] = {
                 "id": eid, "source": "git", "path": str(r),
-                "sha256": _sha256_text(summary)[:16], "excerpt": summary,
+                "sha256": _sha256_text(full_state)[:16], "excerpt": summary,
             }
             ok += 1
         coverage["git"] = {
@@ -106,11 +132,11 @@ def build_packet(
                 continue
             try:
                 data = json.loads(w.read_text(encoding="utf-8-sig"))
-                blob = json.dumps(data, ensure_ascii=False)[:max_chars_per_item]
+                canonical = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
                 eid = f"witness:{_slug(w.stem, 'case')}"
                 evidence_index[eid] = {
                     "id": eid, "source": "witness", "path": str(w),
-                    "sha256": _sha256_text(blob)[:16], "excerpt": blob,
+                    "sha256": _sha256_text(canonical)[:16], "excerpt": canonical[:max_chars_per_item],
                 }
                 ok += 1
             except (OSError, ValueError):
@@ -120,12 +146,25 @@ def build_packet(
             "included": ok, "failed": bad,
         }
 
+    content_digest = packet_content_digest(evidence_index)
+    if previous_packet is None:
+        baseline_initialized = True
+        has_delta = False
+    else:
+        baseline_initialized = False
+        prev_digest = previous_packet.get("content_digest") or packet_content_digest(
+            previous_packet.get("evidence_index") or {}
+        )
+        has_delta = content_digest != prev_digest
+
     return {
         "version": 1,
         "built_utc": _utc_now(),
+        "content_digest": content_digest,
+        "baseline_initialized": baseline_initialized,
         "source_coverage": coverage,
         "evidence_index": evidence_index,
-        "has_delta": bool(evidence_index),
+        "has_delta": has_delta,
     }
 
 
@@ -300,6 +339,7 @@ def main(argv: list[str] | None = None) -> int:
     pb.add_argument("--note", type=Path, action="append", default=[])
     pb.add_argument("--repo", type=Path, action="append", default=[])
     pb.add_argument("--witness", type=Path, action="append", default=[])
+    pb.add_argument("--previous", type=Path, default=None, help="Previous packet JSON for canonical delta comparison")
     pb.add_argument("--out", type=Path, required=True)
 
     pv = sub.add_parser("validate", help="Validate candidate synthesis JSON against an immutable packet")
@@ -316,10 +356,11 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.cmd == "packet":
-        pkt = build_packet(notes=args.note, repos=args.repo, witnesses=args.witness)
+        prev = json.loads(args.previous.read_text(encoding="utf-8-sig")) if args.previous else None
+        pkt = build_packet(notes=args.note, repos=args.repo, witnesses=args.witness, previous_packet=prev)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(pkt, indent=2, ensure_ascii=False), encoding="utf-8")
-        print(f"Packet written: {args.out} ({len(pkt['evidence_index'])} evidence item(s))")
+        print(f"Packet written: {args.out} ({len(pkt['evidence_index'])} evidence item(s), has_delta={pkt['has_delta']})")
         return 0
 
     if args.cmd == "validate":

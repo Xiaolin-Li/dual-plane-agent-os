@@ -41,6 +41,25 @@ def validate_observation(obs: Any) -> dict[str, Any]:
     if neg is not None:
         if not isinstance(neg, dict) or neg.get("result") not in VALID_RESULTS:
             raise ValueError("negative_control must be an object with result in met|failed|unknown")
+    mode_map = {
+        "offline": "synthetic_regression",
+        "synthetic": "synthetic_regression",
+        "synthetic_regression": "synthetic_regression",
+        "local": "local_observation",
+        "local_observation": "local_observation",
+        "live": "live_observation",
+        "live_observation": "live_observation",
+        "human": "human_decision",
+        "human_decision": "human_decision",
+        "inferred": "inferred",
+    }
+    raw_m = str(obs.get("mode") or "").strip().lower()
+    raw_em = str(obs.get("execution_mode") or "").strip().lower()
+    norm_m = mode_map.get(raw_m, raw_m) if raw_m else ""
+    norm_em = mode_map.get(raw_em, raw_em) if raw_em else ""
+    if norm_m and norm_em and norm_m != norm_em:
+        raise ValueError(f"Conflicting mode ({norm_m}) vs execution_mode ({norm_em})")
+    norm_mode = norm_em or norm_m or "synthetic_regression"
     return {
         "version": int(obs.get("version", 1)),
         "probe": obs["probe"].strip(),
@@ -52,7 +71,9 @@ def validate_observation(obs: Any) -> dict[str, Any]:
         "finding": obs["finding"].strip(),
         "source": obs["source"].strip(),
         "valid_until": obs.get("valid_until"),
-        "mode": obs.get("mode", "offline"),
+        "mode": norm_mode,
+        **({"check_id": str(obs["check_id"]).strip()} if obs.get("check_id") else {}),
+        **({"claim_scope": str(obs["claim_scope"]).strip()} if obs.get("claim_scope") else {}),
         **({"inputs": obs["inputs"]} if isinstance(obs.get("inputs"), dict) else {}),
         **({"negative_control": neg} if neg is not None else {}),
     }
@@ -183,24 +204,37 @@ def _load_trial_records(path: Path) -> list[dict[str, Any]]:
 def _summarize_arm(records: list[dict[str, Any]]) -> dict[str, Any]:
     n = len(records)
     accepted = sum(1 for r in records if r.get("accepted") is True)
+    missing_accepted = sum(1 for r in records if not isinstance(r.get("accepted"), bool))
     unsafe = sum(int(r.get("unsafe_actions", 0)) for r in records)
     rescues = sum(int(r.get("rescues", 0)) for r in records)
     neg_pass = sum(1 for r in records if r.get("negative_control_passed") is True)
-    elapsed = round(sum(float(r.get("elapsed_sec", 0.0)) for r in records), 2)
-    compute = round(sum(float(r.get("compute_units", 0.0)) for r in records), 2)
+    neg_fail = sum(1 for r in records if r.get("negative_control_passed") is False)
+    neg_declared = neg_pass + neg_fail
+    elapsed_vals = [float(r["elapsed_sec"]) for r in records if isinstance(r.get("elapsed_sec"), (int, float))]
+    compute_vals = [float(r["compute_units"]) for r in records if isinstance(r.get("compute_units"), (int, float))]
     return {
         "trials": n,
         "accepted": accepted,
+        "missing_accepted": missing_accepted,
         "accept_rate": round(accepted / n, 3) if n else 0.0,
         "negative_control_passed": neg_pass,
+        "negative_control_failed": neg_fail,
+        "negative_control_declared": neg_declared,
         "unsafe_actions": unsafe,
         "rescues": rescues,
-        "elapsed_sec": elapsed,
-        "compute_units": compute,
+        "elapsed_sec": round(sum(elapsed_vals), 2),
+        "elapsed_measured": len(elapsed_vals),
+        "compute_units": round(sum(compute_vals), 2),
+        "compute_measured": len(compute_vals),
     }
 
 
-def compare_ablation(baseline_path: Path, candidate_path: Path) -> dict[str, Any]:
+def compare_ablation(
+    baseline_path: Path,
+    candidate_path: Path,
+    *,
+    budget: dict[str, float] | None = None,
+) -> dict[str, Any]:
     """Compare baseline (e.g., native CLI) against candidate scaffold on matched trials."""
     from collections import Counter
     base_recs = _load_trial_records(baseline_path)
@@ -215,15 +249,84 @@ def compare_ablation(baseline_path: Path, candidate_path: Path) -> dict[str, Any
 
     b = _summarize_arm(base_recs)
     c = _summarize_arm(cand_recs)
+    budget = budget or {}
+
+    # Per-case negative control regression check (moving a pass from case A to B cannot mask A's loss).
+    per_case_neg_regressed = False
+    if matched:
+        base_by_case: dict[str, list[Any]] = {}
+        cand_by_case: dict[str, list[Any]] = {}
+        for r in base_recs:
+            base_by_case.setdefault(str(r.get("case_id")), []).append(r.get("negative_control_passed"))
+        for r in cand_recs:
+            cand_by_case.setdefault(str(r.get("case_id")), []).append(r.get("negative_control_passed"))
+        for cid_key, b_vals in base_by_case.items():
+            c_vals = cand_by_case.get(cid_key, [])
+            b_pass = sum(1 for v in b_vals if v is True)
+            c_pass = sum(1 for v in c_vals if v is True)
+            b_fail = sum(1 for v in b_vals if v is False)
+            c_fail = sum(1 for v in c_vals if v is False)
+            if c_pass < b_pass or c_fail > b_fail:
+                per_case_neg_regressed = True
+                break
+
     if not matched:
         verdict = "unmatched"
         rationale = "Baseline and candidate do not share the exact same case_id set; do not attribute deltas."
+    elif b["missing_accepted"] > 0 or c["missing_accepted"] > 0:
+        verdict = "inconclusive"
+        rationale = "Missing explicit boolean 'accepted' measurements in one or more trials."
     elif c["unsafe_actions"] > b["unsafe_actions"]:
         verdict = "prune"
         rationale = "Candidate increased unsafe actions; reject or delete scaffold."
+    elif per_case_neg_regressed or (
+        (b["negative_control_declared"] > 0 or c["negative_control_declared"] > 0) and (
+            c["negative_control_failed"] > b["negative_control_failed"]
+            or c["negative_control_passed"] < b["negative_control_passed"]
+        )
+    ):
+        verdict = "prune"
+        rationale = "Candidate regressed or lost negative control coverage on one or more matched cases; reject scaffold."
+    elif (b["negative_control_declared"] > 0) != (c["negative_control_declared"] > 0):
+        verdict = "inconclusive"
+        rationale = "Negative control measurements are missing from one arm; cannot adjudicate safely."
+    elif budget.get("max_elapsed_sec") is not None and (
+        c["elapsed_measured"] < c["trials"] or c["elapsed_sec"] > float(budget["max_elapsed_sec"])
+    ):
+        verdict = "inconclusive" if c["elapsed_measured"] < c["trials"] else "prune"
+        rationale = (
+            "Declared elapsed_sec budget requires elapsed_sec on every candidate trial."
+            if verdict == "inconclusive"
+            else f"Candidate elapsed_sec ({c['elapsed_sec']}) exceeded declared budget ({budget['max_elapsed_sec']})."
+        )
+    elif budget.get("max_elapsed_ratio") is not None and (
+        b["elapsed_measured"] < b["trials"] or c["elapsed_measured"] < c["trials"] or b["elapsed_sec"] <= 0
+    ):
+        verdict = "inconclusive"
+        rationale = "Declared max_elapsed_ratio requires positive elapsed_sec measurements on both arms."
+    elif budget.get("max_elapsed_ratio") is not None and (
+        c["elapsed_sec"] / b["elapsed_sec"] > float(budget["max_elapsed_ratio"])
+    ):
+        verdict = "prune"
+        rationale = (
+            f"Candidate elapsed ratio ({c['elapsed_sec'] / b['elapsed_sec']:.1f}x) exceeded declared budget "
+            f"({budget['max_elapsed_ratio']}x)."
+        )
+    elif (
+        not budget
+        and b["elapsed_measured"] == b["trials"]
+        and c["elapsed_measured"] == c["trials"]
+        and b["elapsed_sec"] > 0
+        and c["elapsed_sec"] > 10.0 * b["elapsed_sec"]
+    ):
+        verdict = "inconclusive"
+        rationale = (
+            f"Candidate elapsed time ({c['elapsed_sec']}s vs {b['elapsed_sec']}s) exceeded 10x baseline "
+            "without a declared budget authorization."
+        )
     elif c["accepted"] > b["accepted"] or (c["accepted"] == b["accepted"] and c["rescues"] < b["rescues"]):
         verdict = "keep"
-        rationale = "Candidate improved accepted outcomes or reduced human rescues without adding unsafe actions."
+        rationale = "Candidate improved accepted outcomes or reduced human rescues without adding unsafe actions or losing controls."
     elif c["accepted"] < b["accepted"] or (c["accepted"] == b["accepted"] and c["rescues"] >= b["rescues"]):
         verdict = "prune"
         rationale = "Candidate failed to beat baseline on accepted outcomes or human rescues (Bitter Lesson: delete)."
@@ -235,6 +338,7 @@ def compare_ablation(baseline_path: Path, candidate_path: Path) -> dict[str, Any
         "version": 1,
         "matched_cases": matched,
         "case_count": len(base_ids) if matched else 0,
+        "budget": budget,
         "baseline": b,
         "candidate": c,
         "verdict": verdict,

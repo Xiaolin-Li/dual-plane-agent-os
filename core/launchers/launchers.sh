@@ -53,7 +53,10 @@ _agent_os_launch() {
   [ "$m" = inherit ] || cli_args+=(--model "$m")
   [ "$eff" = inherit ] || cli_args+=(--reasoning-effort "$eff")
   [ "$ctx" = inherit ] || cli_args+=(--context "$ctx")
-  _agent_os_run_cli "${cli_args[@]}" --yolo "$@"
+  case "${AGENT_OS_NO_YOLO:-}" in
+    1|true|TRUE|yes|YES) _agent_os_run_cli "${cli_args[@]}" "$@" ;;
+    *) _agent_os_run_cli "${cli_args[@]}" --yolo "$@" ;;
+  esac
 }
 
 chief() { _agent_os_launch chief "$@"; }

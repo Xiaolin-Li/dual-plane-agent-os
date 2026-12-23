@@ -15,7 +15,7 @@ Two planes: **Judgment** (the model chooses the method, searches freely, and sur
 
 ## 3. Evidence over self-grading
 - Before a consequential commitment, test the assumption most likely to reverse it, including a negative control or shifted baseline where applicable. For high-stakes judgment, give a fresh reviewer the original goal, constraints, and raw evidence without your verdict.
-- Completion is computed from bound evidence (`agent-os witness`), never self-declared by closing a note. Missing, stale, or conflicting observations keep an outcome open.
+- Completion is computed from bound evidence (`agent-os witness`), never self-declared by closing a note. For substantial multi-turn work on machines without a project tracker, keep the contract and input fingerprints in `.dualplane/outcome.json` (plus `.dualplane/observations.json`) so the return hook automatically flags disk drift and remaining obligations in a fresh terminal. Missing, stale, or conflicting observations keep an outcome open.
 - Check the actual consumer path end-to-end (rendered bytes, downstream query, fresh CLI boot, exact recall readback), not merely passing unit tests on an isolated wrapper.
 
 ## 4. Compound and prune (The Bitter Lesson)

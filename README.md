@@ -1,4 +1,4 @@
-# Dual-Plane Agent OS · v4.0.0
+# Dual-Plane Agent OS · v4.1.0
 
 **Hand over a hard problem. Leave. Return to what changed, what is actually established, and what genuinely needs you.**
 
@@ -36,7 +36,7 @@ On Windows PowerShell use `python install.py --adopt-legacy` (or `pwsh -File .\i
 
 ## Core vs Optional & Cross-Harness Support
 
-- **Core:** Lean v4 contract (`core/AGENTS.md` + resident snippet), unified `agent-os` CLI (`witness`, `probe`, `dream`, `knowledge`, `decision_view`, `session_doctor`, `set_models`), Plane-0 verifiers, four optional specialist agent profiles (`source-scout`, `deep-builder`, `clean-verifier`, `editorial-designer`), `human-grade-engineering` skill, shell launchers (`chief`, `eng`, `agent-os`, `agent-os-preset`, `agent-os-doctor`), and quiet fail-open hooks (no default `agentStop`).
+- **Core:** Lean v4 contract (`core/AGENTS.md` + resident snippet), unified `agent-os` CLI (`witness` with provenance/`admissible_modes`/`claim_scope`, `probe`, `dream`, `knowledge`, `decision_view`, `session_doctor`, `set_models`), Plane-0 verifiers, four optional specialist agent profiles (`source-scout`, `deep-builder`, `clean-verifier`, `editorial-designer`), `human-grade-engineering` skill, shell launchers (`chief`, `eng`, `agent-os`, `agent-os-preset`, `agent-os-doctor`; set `AGENT_OS_NO_YOLO=1` to opt out of full permissions), and quiet fail-open hooks (no default `agentStop`; `<30ms` read-only Return check on `.dualplane/outcome.json` when present, `0ms` idle otherwise).
 - **Optional (`--pack vm-ops` on Linux / `--with-optional`):** `spawn_worker.py` + Linux VM background scripts only. Obsolete v3 `cockpit`, `continuation_gate`, and `dual-plane-mission` are retired.
 - **Cross-Harness:** Copilot CLI receives instructions, agents, skill, settings, and hooks; Claude Code receives agent profiles when `~/.claude` exists; Claude Code and Codex CLI can invoke the contract and Python CLI directly.
 
